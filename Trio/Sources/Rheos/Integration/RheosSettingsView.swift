@@ -442,6 +442,9 @@ struct RheosChangeLogView: View {
     @State private var resistanceLine = ""
     @State private var status = ""
     @State private var busy = false
+    @State private var tunerLine = ""
+    @State private var tunerPending = ""
+    @AppStorage(RheosCoordinator.tunerEnabledKey) private var tunerEnabled = false
 
     var body: some View {
         Form {
@@ -449,6 +452,19 @@ struct RheosChangeLogView: View {
                 Section {
                     Text(status).font(.footnote)
                 }
+            }
+            Section {
+                Toggle("Einstellungs-Tuner", isOn: $tunerEnabled)
+                if !tunerPending.isEmpty {
+                    Text(tunerPending).font(.footnote)
+                }
+                if !tunerLine.isEmpty {
+                    Text(tunerLine).font(.footnote).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Tuner")
+            } footer: {
+                Text("Nur in Scharf. Höchstens eine Änderung pro Tag an Max SMB- / UAM-Minuten (±5), SMB-Abgabeanteil (±0,05), Sicherheitsschwelle (±2 mg/dL) oder Dynamic-ISF-Faktor (±0,05). Nach mindestens einem Tag behalten oder zurück; nach einem Tief unter 70 innerhalb von 3 h nach einem SMB sofort zurück. Mehr als ±30 % und Sigmoid/logarithmisch nur über eine Karte im Chat. Nie während Handy-frei oder einem Override. Kein Bolus.")
             }
             Section {
                 if records.isEmpty {
@@ -493,6 +509,12 @@ struct RheosChangeLogView: View {
         records = Array((state.changeLog ?? []).reversed())
         outcomes = state.presetOutcomes ?? []
         resistanceLine = state.resistance?.line ?? ""
+        tunerLine = state.tuner?.lastLine ?? ""
+        if let pending = state.tuner?.pending, let parameter = RheosTunerParameter(rawValue: pending.parameter) {
+            tunerPending = "In Bewertung: \(parameter.title) \(parameter.format(pending.old)) → \(parameter.format(pending.new)) seit \(Self.stamp(pending.date))."
+        } else {
+            tunerPending = ""
+        }
     }
 
     private func row(_ record: RheosChangeRecord) -> some View {

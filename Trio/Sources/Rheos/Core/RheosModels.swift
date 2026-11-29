@@ -625,6 +625,15 @@ struct RheosChangeRecord: Codable, Equatable, Identifiable {
     var previousBounds: RheosBounds? = nil
     var undoable: Bool? = nil
     var undoneAt: Date? = nil
+    /// Tuner rows: the `RheosTunerParameter` and its values before and after. Preset rows: the
+    /// percent before and after. Nil in older files.
+    var parameter: String? = nil
+    var previousValue: Double? = nil
+    var newValue: Double? = nil
+    /// Override, preset and new-preset rows: the Core Data id of the row Rheos wrote, so undo
+    /// touches only that row.
+    var presetID: String? = nil
+    var presetName: String? = nil
 }
 
 enum RheosChangeLog {
@@ -740,8 +749,11 @@ enum RheosPresetMeaning {
     }
 
     static let synonyms: [Concept: [String]] = [
-        .krank: ["krank", "erkältet", "grippe", "fieber", "sick"],
-        .sport: ["sport", "wandern", "wanderung", "wanderschaft", "radfahren", "laufen", "training", "workout"],
+        .krank: ["krank", "erkältet", "grippe", "fieber", "infekt", "sick"],
+        .sport: [
+            "sport", "wandern", "wander", "wanderung", "wanderschaft", "radfahren", "radtour", "laufen", "joggen",
+            "training", "workout"
+        ],
         .auftritte: ["auftritt", "auftritte", "gig", "konzert", "show", "showtime", "bühne"]
     ]
 
@@ -797,4 +809,179 @@ enum RheosPresetMeaning {
         default: return concept(of: kind)
         }
     }
+}
+
+// MARK: - Chat action cards, preset suggestions and the settings tuner
+
+/// What a chat card does on „Bestätigen“. The app builds the execution from the card's fields;
+/// text from a language model never runs anything. No kind can give a bolus.
+enum RheosChatActionKind: String {
+    /// Start a time-boxed Trio override (50–130 %, at most 72 h).
+    case startOverride = "override"
+    /// Change the percent of a saved override preset.
+    case presetAdjust
+    /// Save a new override preset from a pattern that repeats.
+    case presetNew
+    /// A tuner step beyond ±30 % of the value the tuner started from.
+    case tunerLimit
+    /// Dynamic ISF formula: sigmoid or logarithmic. Only ever through a card.
+    case formula
+}
+
+/// A proposal in the Rheos chat with „Bestätigen“ and „Abbrechen“.
+struct RheosChatAction: Codable, Equatable, Identifiable {
+    var id: String
+    var createdAt: Date
+    /// `RheosChatActionKind` raw value.
+    var kind: String
+    var title: String
+    var detail: String
+    var presetName: String? = nil
+    /// `RheosPresetLearning.key(for:)` of the preset, so a declined proposal is not repeated.
+    var presetKey: String? = nil
+    var percent: Double? = nil
+    var oldPercent: Double? = nil
+    var minutes: Double? = nil
+    var ends: Date? = nil
+    /// Tuner and formula cards: `RheosTunerParameter` raw value and the values.
+    var parameter: String? = nil
+    var oldValue: Double? = nil
+    var newValue: Double? = nil
+    var reason: String? = nil
+    /// "open", "confirmed" or "cancelled". Nil reads as open.
+    var status: String? = nil
+    var decidedAt: Date? = nil
+    var result: String? = nil
+
+    var isOpen: Bool { (status ?? "open") == "open" }
+
+    /// Override cards are about now and go stale after six hours; the others after a week.
+    func isCurrent(now: Date) -> Bool {
+        guard isOpen else { return false }
+        if let ends, ends <= now { return false }
+        let lifetime: TimeInterval = kind == RheosChatActionKind.startOverride.rawValue ? 6 * 3600 : 7 * 86400
+        return now.timeIntervalSince(createdAt) < lifetime
+    }
+}
+
+/// A saved override preset as the suggestions see it.
+struct RheosPresetInfo: Equatable {
+    var name: String
+    var percent: Double
+}
+
+/// The Trio settings the tuner may move, each in small steps inside Trio's own picker range.
+enum RheosTunerParameter: String, CaseIterable {
+    case maxSMBMinutes
+    case maxUAMMinutes
+    case smbDeliveryRatio
+    case threshold
+    case adjustmentFactor
+    case adjustmentFactorSigmoid
+    /// 1 = sigmoid, 0 = logarithmic. Never moved by the tuner on its own.
+    case sigmoid
+
+    var title: String {
+        switch self {
+        case .maxSMBMinutes: return "Max SMB-Minuten"
+        case .maxUAMMinutes: return "Max UAM-SMB-Minuten"
+        case .smbDeliveryRatio: return "SMB-Abgabeanteil"
+        case .threshold: return "Sicherheitsschwelle"
+        case .adjustmentFactor: return "Dynamic-ISF-Faktor"
+        case .adjustmentFactorSigmoid: return "Dynamic-ISF-Faktor (Sigmoid)"
+        case .sigmoid: return "Dynamic-ISF-Formel"
+        }
+    }
+
+    var step: Double {
+        switch self {
+        case .maxSMBMinutes, .maxUAMMinutes: return 5
+        case .smbDeliveryRatio, .adjustmentFactor, .adjustmentFactorSigmoid: return 0.05
+        case .threshold: return 2
+        case .sigmoid: return 1
+        }
+    }
+
+    /// Trio's picker limits (`PickerSettingsProvider`).
+    var range: ClosedRange<Double> {
+        switch self {
+        case .maxSMBMinutes, .maxUAMMinutes: return 15 ... 180
+        case .smbDeliveryRatio: return 0.3 ... 0.7
+        case .threshold: return 60 ... 120
+        case .adjustmentFactor: return 0.3 ... 3.0
+        case .adjustmentFactorSigmoid: return 0.1 ... 2.0
+        case .sigmoid: return 0 ... 1
+        }
+    }
+
+    var decimals: Int {
+        switch self {
+        case .maxSMBMinutes, .maxUAMMinutes, .threshold, .sigmoid: return 0
+        case .smbDeliveryRatio, .adjustmentFactor, .adjustmentFactorSigmoid: return 2
+        }
+    }
+
+    /// A higher value gives more insulin, except for the threshold, where a lower one does.
+    var higherGivesMoreInsulin: Bool { self != .threshold }
+
+    func clamped(_ value: Double) -> Double {
+        guard value.isFinite else { return range.lowerBound }
+        let factor = decimals == 0 ? 1.0 : 100.0
+        let rounded = (value * factor).rounded() / factor
+        return min(max(rounded, range.lowerBound), range.upperBound)
+    }
+
+    func format(_ value: Double) -> String {
+        switch self {
+        case .maxSMBMinutes, .maxUAMMinutes: return String(format: "%.0f min", value)
+        case .threshold: return String(format: "%.0f mg/dL", value)
+        case .sigmoid: return value >= 0.5 ? "Sigmoid" : "logarithmisch"
+        case .smbDeliveryRatio, .adjustmentFactor, .adjustmentFactorSigmoid: return RheosChangeLog.number(value)
+        }
+    }
+}
+
+/// One tuner change and how it went.
+struct RheosTunerChange: Codable, Equatable, Identifiable {
+    var id: String
+    /// `RheosTunerParameter` raw value.
+    var parameter: String
+    var old: Double
+    var new: Double
+    var date: Date
+    var reason: String
+    /// True when the new value gives more insulin than the old one.
+    var moreInsulin: Bool
+    /// The three days before the change, to compare with.
+    var beforeTIR: Double? = nil
+    var beforeLowPercent: Double? = nil
+    var beforePostSMBLowsPerDay: Double? = nil
+    /// "pending", "kept", "reverted", "autoReverted", "undone" or "overridden".
+    var outcome: String? = nil
+    var decidedAt: Date? = nil
+    var note: String? = nil
+}
+
+/// The tuner's memory: the value each parameter had when the tuner first moved it (the ±30 % cap
+/// is measured from there), the change under evaluation and the day of the last change.
+struct RheosTunerState: Codable, Equatable {
+    var baselines: [String: Double]? = nil
+    var pending: RheosTunerChange? = nil
+    /// yyyy-MM-dd of the last change or revert. At most one per day.
+    var lastChangeDay: String? = nil
+    var history: [RheosTunerChange]? = nil
+    var lastLine: String? = nil
+}
+
+/// Glucose outcome of a window for the tuner.
+struct RheosTunerMetrics: Equatable {
+    var readings: Int
+    var days: Double
+    var timeInRange: Double
+    var lowPercent: Double
+    var highPercent: Double
+    /// Separate lows under 70 mg/dL with an SMB in the three hours before.
+    var postSMBLows: Int
+
+    var postSMBLowsPerDay: Double { days > 0 ? Double(postSMBLows) / days : 0 }
 }

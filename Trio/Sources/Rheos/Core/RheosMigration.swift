@@ -51,6 +51,11 @@ struct RheosStateDocument: Codable, Equatable {
     var capProposals: [RheosCapProposal]? = nil
     /// Latest resistance and illness assessment. Missing on older files.
     var resistance: RheosResistance? = nil
+    /// Chat cards (overrides, preset changes, tuner steps beyond ±30 %), open or decided.
+    /// Missing on older files.
+    var chatActions: [RheosChatAction]? = nil
+    /// The settings tuner's state. Missing on older files.
+    var tuner: RheosTunerState? = nil
 
     static let empty = RheosStateDocument(
         schemaVersion: RheosSchema.current,

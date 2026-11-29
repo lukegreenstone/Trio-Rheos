@@ -10,6 +10,7 @@ struct RheosHomeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var question = ""
     @State private var answer = ""
+    @State private var cardToken = 0
     @State private var showCamera = false
     @State private var cameraJPEG: Data?
 
@@ -47,6 +48,7 @@ struct RheosHomeSheet: View {
                     if !answer.isEmpty {
                         Text(answer).font(.footnote)
                     }
+                    RheosActionCards(resolver: resolver, token: cardToken)
                 }
                 RheosMealForm(
                     resolver: resolver,
@@ -91,6 +93,12 @@ struct RheosHomeSheet: View {
             settingsNote: RheosTrioSettingsReader.note(resolver: resolver) + "\n" + (RheosStore.shared.loadDocument().activity?.line ?? "")
         )
         answer = "\(result.text)\n\nQuelle: \(result.source)"
+        // A wish like „ich bin heute krank“ becomes a card; it runs only on „Bestätigen“.
+        _ = await resolver.resolve(RheosCoordinator.self)?.proposeChatActions(
+            question: question,
+            modelKinds: result.suggestions.map(\.kind)
+        )
+        cardToken += 1
     }
 }
 

@@ -806,3 +806,635 @@ enum RheosResistanceCheck {
         )
     }
 }
+
+// MARK: - Chat intents
+
+/// Local intent detection for chat cards: the preset meaning (`RheosPresetMeaning`), a duration
+/// and an optional percent. It only proposes. Nothing runs before „Bestätigen“, and a language
+/// model's text never runs anything.
+enum RheosChatIntent {
+    static let percentRange: ClosedRange<Double> = 50 ... 130
+    static let defaultMinutes: Double = 24 * 60
+    static let maximumMinutes: Double = 72 * 60
+    static let minimumMinutes: Double = 30
+    static let eveningHour = 20
+
+    struct OverrideRequest: Equatable {
+        var concept: RheosPresetMeaning.Concept
+        var percent: Double?
+        var minutes: Double
+        var ends: Date
+        /// The wish was longer than 72 h and was cut to 72 h.
+        var clipped: Bool
+    }
+
+    /// A negation or a look back: no card.
+    static let blockers: Set<String> = [
+        "nicht", "kein", "keine", "keinen", "nie", "war", "warst", "waren", "gestern", "vorgestern",
+        "letzte", "letzten", "letztes", "letzter", "not", "yesterday"
+    ]
+
+    /// A question about the data is not a wish to start something.
+    static let questionStarts: Set<String> = [
+        "wie", "was", "warum", "wann", "wieso", "weshalb", "welche", "welcher", "welches", "wo", "woran", "wieviel",
+        "how", "what", "why", "when", "which"
+    ]
+
+    static let numberWords: [String: Double] = [
+        "ein": 1, "eine": 1, "einen": 1, "einem": 1, "zwei": 2, "drei": 3, "vier": 4, "funf": 5, "sechs": 6,
+        "acht": 8, "zwolf": 12, "one": 1, "two": 2, "three": 3
+    ]
+
+    static let weekdays: [String: Int] = [
+        "sonntag": 1, "montag": 2, "dienstag": 3, "mittwoch": 4, "donnerstag": 5, "freitag": 6, "samstag": 7,
+        "sonnabend": 7, "sunday": 1, "monday": 2, "tuesday": 3, "wednesday": 4, "thursday": 5, "friday": 6,
+        "saturday": 7
+    ]
+
+    static let switchWords: Set<String> = [
+        "umstellen", "umschalten", "wechseln", "wechsle", "wechsel", "schalte", "schalten", "stell", "stelle",
+        "nimm", "nutze", "nutzen", "verwende", "verwenden", "aktiviere", "switch", "use"
+    ]
+
+    static func isBlocked(_ text: String) -> Bool {
+        let words = RheosPresetMeaning.tokens(text)
+        guard let first = words.first else { return true }
+        return questionStarts.contains(first) || words.contains(where: { blockers.contains($0) })
+    }
+
+    /// Used when there is no saved preset of that meaning and the text names no percent.
+    static func defaultPercent(_ concept: RheosPresetMeaning.Concept) -> Double {
+        switch concept {
+        case .krank: return 120
+        case .sport: return 70
+        case .auftritte: return 100
+        }
+    }
+
+    static func clampPercent(_ value: Double) -> Double {
+        guard value.isFinite else { return 100 }
+        return min(max(value.rounded(), percentRange.lowerBound), percentRange.upperBound)
+    }
+
+    /// „Ich bin heute krank“ → Krank for 24 h; „Wochenende Wanderschaft“ → Sport until Sunday 20:00.
+    static func overrideRequest(in text: String, now: Date, calendar: Calendar) -> OverrideRequest? {
+        guard !isBlocked(text) else { return nil }
+        let words = RheosPresetMeaning.tokens(text)
+        guard let concept = words.lazy.compactMap({ RheosPresetMeaning.concept(of: $0) }).first else { return nil }
+        return request(concept: concept, text: text, now: now, calendar: calendar)
+    }
+
+    /// Duration and percent from the text. Default 24 h, never longer than 72 h.
+    static func request(
+        concept: RheosPresetMeaning.Concept,
+        text: String,
+        now: Date,
+        calendar: Calendar
+    ) -> OverrideRequest {
+        let words = RheosPresetMeaning.tokens(text)
+        let numberPattern = #"\b(\d+(?:[.,]\d+)?|ein|eine|einen|einem|zwei|drei|vier|funf|sechs|acht|zwolf|one|two|three)\s*-?\s*"#
+        var minutes = defaultMinutes
+        if let hours = firstNumber(numberPattern + #"(?:h|std|stunde|stunden|hour|hours)\b"#, in: text), hours > 0 {
+            minutes = hours * 60
+        } else if let days = firstNumber(numberPattern + #"(?:tag|tage|tagen|day|days)\b"#, in: text), days > 0 {
+            minutes = days * 24 * 60
+        } else if let weekday = weekday(in: words), let end = evening(weekday: weekday, after: now, calendar: calendar) {
+            minutes = end.timeIntervalSince(now) / 60
+        }
+        let clipped = minutes > maximumMinutes
+        let bounded = min(max(minutes, minimumMinutes), maximumMinutes).rounded()
+        return OverrideRequest(
+            concept: concept,
+            percent: percent(in: text),
+            minutes: bounded,
+            ends: now.addingTimeInterval(bounded * 60),
+            clipped: clipped
+        )
+    }
+
+    static func percent(in text: String) -> Double? {
+        firstNumber(#"\b(\d{2,3})\s*(?:%|prozent|percent)"#, in: text).map(clampPercent)
+    }
+
+    /// The first capture group of `pattern` in the folded text, as a number.
+    static func firstNumber(_ pattern: String, in text: String) -> Double? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let folded = RheosPresetMeaning.fold(text)
+        let range = NSRange(folded.startIndex..., in: folded)
+        guard let match = regex.firstMatch(in: folded, range: range),
+              let captured = Range(match.range(at: 1), in: folded) else { return nil }
+        let raw = String(folded[captured]).replacingOccurrences(of: ",", with: ".")
+        return Double(raw) ?? numberWords[raw]
+    }
+
+    /// „Wochenende“ means until Sunday; „bis Freitag“ until Friday.
+    static func weekday(in words: [String]) -> Int? {
+        if words.contains(where: { $0.hasPrefix("wochenende") || $0 == "weekend" }) { return 1 }
+        for (index, word) in words.enumerated() where (word == "bis" || word == "until") && index + 1 < words.count {
+            let next = words[index + 1]
+            if let day = weekdays.first(where: { next.hasPrefix($0.key) })?.value { return day }
+        }
+        return nil
+    }
+
+    /// The next `weekday` at 20:00 after `now` (today when it is that day and still before 20:00).
+    static func evening(weekday: Int, after now: Date, calendar: Calendar) -> Date? {
+        var components = DateComponents()
+        components.weekday = weekday
+        components.hour = eveningHour
+        components.minute = 0
+        components.second = 0
+        return calendar.nextDate(after: now, matching: components, matchingPolicy: .nextTime)
+    }
+
+    /// true = sigmoid, false = logarithmic, nil = no switch asked for.
+    static func formulaRequest(in text: String) -> Bool? {
+        let words = RheosPresetMeaning.tokens(text)
+        guard words.contains(where: { switchWords.contains($0) }) else { return nil }
+        let sigmoid = words.firstIndex { $0.hasPrefix("sigmoid") }
+        let logarithmic = words.firstIndex { $0.hasPrefix("logarithm") }
+        switch (sigmoid, logarithmic) {
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        case let (.some(sigmoidIndex), .some(logIndex)):
+            // „von logarithmisch auf sigmoid“: the word after „auf“ wins.
+            guard let target = words.firstIndex(where: { $0 == "auf" || $0 == "to" || $0 == "zu" }) else { return nil }
+            if sigmoidIndex == target + 1 { return true }
+            if logIndex == target + 1 { return false }
+            return nil
+        case (.none, .none):
+            return nil
+        }
+    }
+
+    static func percentText(_ value: Double) -> String {
+        String(format: "%.0f %%", value)
+    }
+
+    static func durationText(_ minutes: Double) -> String {
+        let rounded = Int(minutes.rounded())
+        if rounded >= 60, rounded % 60 == 0 { return "\(rounded / 60) h" }
+        if rounded >= 60 { return String(format: "%.1f h", minutes / 60).replacingOccurrences(of: ".", with: ",") }
+        return "\(rounded) min"
+    }
+
+    static func endText(_ date: Date, calendar: Calendar) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "de_DE")
+        formatter.dateFormat = "EE dd.MM. HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
+/// Cards for the chat. Each one only describes; the app executes it after „Bestätigen“.
+enum RheosChatCards {
+    static func startOverride(
+        _ request: RheosChatIntent.OverrideRequest,
+        presetName: String,
+        presetPercent: Double?,
+        now: Date,
+        calendar: Calendar
+    ) -> RheosChatAction {
+        let wanted = request.percent ?? presetPercent ?? RheosChatIntent.defaultPercent(request.concept)
+        let percent = RheosChatIntent.clampPercent(wanted)
+        let percentText = RheosChatIntent.percentText(percent)
+        let presetNote = presetPercent == nil
+            ? "Es gibt kein Preset „\(presetName)“; Rheos legt ein eigenes befristetes Override an."
+            : "Mit den Einstellungen deines Presets „\(presetName)“, aber \(percentText) und befristet. Das Preset selbst bleibt."
+        let capNote = abs(wanted - percent) >= 0.5 ? " Erlaubt sind 50–130 %, deshalb \(percentText)." : ""
+        let clipNote = request.clipped ? " Länger als 72 h geht nicht; Rheos schlägt 72 h vor." : ""
+        return RheosChatAction(
+            id: "override-\(UUID().uuidString)",
+            createdAt: now,
+            kind: RheosChatActionKind.startOverride.rawValue,
+            title: "Override „\(presetName)“ \(percentText) für \(RheosChatIntent.durationText(request.minutes)) starten?",
+            detail: "Bis \(RheosChatIntent.endText(request.ends, calendar: calendar)), endet von selbst. \(presetNote)\(capNote)\(clipNote) Ein laufendes Override endet dabei. Startet erst mit „Bestätigen“. Kein Bolus.",
+            presetName: presetName,
+            presetKey: RheosPresetLearning.key(for: presetName),
+            percent: percent,
+            minutes: request.minutes,
+            ends: request.ends
+        )
+    }
+
+    static func formula(sigmoid: Bool, currentSigmoid: Bool, dynamicISFOn: Bool, now: Date) -> RheosChatAction {
+        let target = RheosTunerParameter.sigmoid.format(sigmoid ? 1 : 0)
+        let current = RheosTunerParameter.sigmoid.format(currentSigmoid ? 1 : 0)
+        let offNote = dynamicISFOn ? "" : " Dynamic ISF ist gerade aus; ohne Dynamic ISF lässt Rheos die Formel stehen."
+        return RheosChatAction(
+            id: "formula-\(UUID().uuidString)",
+            createdAt: now,
+            kind: RheosChatActionKind.formula.rawValue,
+            title: "Dynamic ISF auf \(target) umstellen?",
+            detail: "Jetzt: \(current). Gilt ab dem nächsten Loop, zählt als die eine Einstellungsänderung des Tages, steht im Protokoll und lässt sich rückgängig machen. Nicht während Handy-frei oder einem Override.\(offNote) Kein Bolus.",
+            parameter: RheosTunerParameter.sigmoid.rawValue,
+            oldValue: currentSigmoid ? 1 : 0,
+            newValue: sigmoid ? 1 : 0
+        )
+    }
+
+    static func tunerLimit(
+        _ parameter: RheosTunerParameter,
+        old: Double,
+        new: Double,
+        baseline: Double,
+        reason: String,
+        now: Date
+    ) -> RheosChatAction {
+        RheosChatAction(
+            id: "tuner-\(UUID().uuidString)",
+            createdAt: now,
+            kind: RheosChatActionKind.tunerLimit.rawValue,
+            title: "\(parameter.title): \(parameter.format(old)) → \(parameter.format(new))?",
+            detail: "Das ist mehr als ±30 % vom Startwert \(parameter.format(baseline)). \(reason) Gilt erst mit „Bestätigen“, steht im Protokoll und lässt sich rückgängig machen. Kein Bolus.",
+            parameter: parameter.rawValue,
+            oldValue: old,
+            newValue: new,
+            reason: String(reason.prefix(300))
+        )
+    }
+
+    static func preset(_ proposal: RheosPresetSuggestions.Proposal, now: Date) -> RheosChatAction {
+        RheosChatAction(
+            id: "\(proposal.kind.rawValue)-\(UUID().uuidString)",
+            createdAt: now,
+            kind: proposal.kind.rawValue,
+            title: proposal.title,
+            detail: proposal.detail,
+            presetName: proposal.name,
+            presetKey: proposal.key,
+            percent: proposal.percent,
+            oldPercent: proposal.oldPercent,
+            minutes: proposal.minutes
+        )
+    }
+}
+
+// MARK: - Preset suggestions
+
+/// From the per-preset outcomes (`RheosPresetLearning`): a preset that often ends low gets a
+/// proposal for 10 % less, one that stays high without lows 10 % more; an override started by
+/// hand three times in 30 days without a preset gets a proposal to save it. Each is a chat card
+/// and changes nothing before „Bestätigen“. A declined one is not proposed again for a week.
+enum RheosPresetSuggestions {
+    static let minimumRuns = 3
+    static let minimumHours = 3.0
+    static let step = 10.0
+    static let quietDays = 7.0
+
+    struct Proposal: Equatable {
+        var kind: RheosChatActionKind
+        var key: String
+        var name: String
+        var oldPercent: Double?
+        var percent: Double
+        var minutes: Double?
+        var title: String
+        var detail: String
+    }
+
+    static func proposals(
+        outcomes: [RheosPresetOutcome],
+        presets: [RheosPresetInfo],
+        adjustments: [RheosAdjustmentInterval],
+        recent: [RheosChatAction],
+        now: Date
+    ) -> [Proposal] {
+        func blocked(_ key: String) -> Bool {
+            recent.contains { action in
+                guard action.presetKey == key,
+                      action.kind == RheosChatActionKind.presetAdjust.rawValue
+                      || action.kind == RheosChatActionKind.presetNew.rawValue
+                else { return false }
+                if action.isOpen { return action.isCurrent(now: now) }
+                return now.timeIntervalSince(action.decidedAt ?? action.createdAt) < quietDays * 86400
+            }
+        }
+        var result: [Proposal] = []
+        for outcome in outcomes where outcome.runs >= minimumRuns && outcome.hours >= minimumHours && !blocked(outcome.key) {
+            guard let preset = presets.first(where: { RheosPresetLearning.key(for: $0.name) == outcome.key }) else { continue }
+            let old = preset.percent
+            let lowShare = outcome.lowPercent ?? 0
+            let lowsPerRun = Double(outcome.lows) / Double(max(outcome.runs, 1))
+            let stats = RheosPresetLearning.line(outcome)
+            if lowShare >= 4 || lowsPerRun >= 0.5 {
+                let target = RheosChatIntent.clampPercent(old - step)
+                guard target < old else { continue }
+                result.append(Proposal(
+                    kind: .presetAdjust,
+                    key: outcome.key,
+                    name: preset.name,
+                    oldPercent: old,
+                    percent: target,
+                    minutes: nil,
+                    title: "\(preset.name): oft tief → \(RheosChatIntent.percentText(target)) statt \(RheosChatIntent.percentText(old))?",
+                    detail: "\(stats). Weniger Insulin, solange „\(preset.name)“ läuft. Das gespeicherte Preset ändert sich erst mit „Bestätigen“ und steht dann im Protokoll. Kein Bolus."
+                ))
+            } else if lowShare < 1, outcome.lows == 0, (outcome.timeInRange ?? 100) < 70, (outcome.meanGlucose ?? 0) >= 160 {
+                let target = RheosChatIntent.clampPercent(old + step)
+                guard target > old else { continue }
+                result.append(Proposal(
+                    kind: .presetAdjust,
+                    key: outcome.key,
+                    name: preset.name,
+                    oldPercent: old,
+                    percent: target,
+                    minutes: nil,
+                    title: "\(preset.name): oft hoch → \(RheosChatIntent.percentText(target)) statt \(RheosChatIntent.percentText(old))?",
+                    detail: "\(stats). Etwas mehr Insulin, solange „\(preset.name)“ läuft. Das gespeicherte Preset ändert sich erst mit „Bestätigen“ und steht dann im Protokoll. Kein Bolus."
+                ))
+            }
+        }
+
+        // Overrides started by hand, one run per start, the last 30 days.
+        let since = now.addingTimeInterval(-30 * 86400)
+        var runs: [RheosAdjustmentInterval] = []
+        for interval in adjustments.filter({ $0.isOverride && $0.start >= since }).sorted(by: { $0.start < $1.start }) {
+            if let last = runs.last,
+               abs(last.start.timeIntervalSince(interval.start)) <= 120,
+               RheosPresetLearning.key(for: last.name) == RheosPresetLearning.key(for: interval.name) { continue }
+            runs.append(interval)
+        }
+        let presetKeys = Set(presets.map { RheosPresetLearning.key(for: $0.name) })
+        let grouped = Dictionary(grouping: runs, by: { RheosPresetLearning.key(for: $0.name) })
+        for key in grouped.keys.sorted() {
+            guard let group = grouped[key], group.count >= minimumRuns, !key.isEmpty,
+                  !presetKeys.contains(key), !blocked(key) else { continue }
+            let name = group.max(by: { $0.start < $1.start })?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? key
+            // Trio names an unnamed override „Override <date>“; that is no pattern.
+            guard !name.isEmpty, !RheosPresetMeaning.fold(name).hasPrefix("override") else { continue }
+            let percents = group.compactMap(\.percent).filter { $0 > 0 }
+            let percent = RheosChatIntent.clampPercent(RheosStats.median(percents) ?? 100)
+            let durations = group.map { $0.effectiveEnd(now: now).timeIntervalSince($0.start) / 60 }.filter { $0 >= 15 }
+            let minutes = min(max(((RheosStats.median(durations) ?? 60) / 15).rounded() * 15, 30), RheosChatIntent.maximumMinutes)
+            result.append(Proposal(
+                kind: .presetNew,
+                key: key,
+                name: name,
+                oldPercent: nil,
+                percent: percent,
+                minutes: minutes,
+                title: "Neues Preset „\(name)“ mit \(RheosChatIntent.percentText(percent)), \(RheosChatIntent.durationText(minutes))?",
+                detail: "Du hast „\(name)“ \(group.count)× in 30 Tagen ohne Preset gestartet. Rheos legt es als Preset an, erst mit „Bestätigen“; es startet dabei nicht. Kein Bolus."
+            ))
+        }
+        return result
+    }
+}
+
+// MARK: - Settings tuner
+
+/// Moves one Trio setting a small step at a time: Max SMB / UAM minutes (±5), the SMB delivery
+/// ratio (±0.05), the threshold (±2 mg/dL) and the Dynamic ISF factor (±0.05). At most one change
+/// a day across everything. A change is judged after at least a day against the three days before
+/// it (time in range, lows, lows after SMB) and kept or reverted; a change toward more insulin is
+/// reverted at once after a low under 70 mg/dL within 3 h after an SMB. More than ±30 % from the
+/// value the tuner started from needs a chat card. The formula (sigmoid / logarithmic) is never
+/// moved here. Override periods and four hours after are left out of every judgement.
+enum RheosTuner {
+    static let capShare = 0.30
+    static let evaluationDelay: TimeInterval = 24 * 3600
+    static let stuckLimit: TimeInterval = 7 * 86400
+    static let postSMBWindow: TimeInterval = 3 * 3600
+    static let lookback: TimeInterval = 3 * 86400
+
+    enum Decision: Equatable {
+        case idle(String)
+        case keep(RheosTunerChange, String)
+        case revert(RheosTunerChange, String, automatic: Bool)
+        case change(RheosTunerParameter, old: Double, new: Double, reason: String)
+        case beyondCap(RheosTunerParameter, old: Double, new: Double, reason: String)
+    }
+
+    static func dayKey(_ date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    static func clock(_ date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    static func moreInsulin(_ parameter: RheosTunerParameter, old: Double, new: Double) -> Bool {
+        parameter.higherGivesMoreInsulin ? new > old : new < old
+    }
+
+    static func beyondCap(_ value: Double, baseline: Double) -> Bool {
+        guard baseline.isFinite, baseline > 0 else { return false }
+        return abs(value - baseline) / baseline > capShare + 1e-9
+    }
+
+    /// The data the tuner judges: override periods plus four hours after are left out.
+    static func judged(_ dataset: RheosDataset, now: Date) -> RheosDataset {
+        RheosOverrideLearning.baseLearningSet(dataset, now: now)
+    }
+
+    /// Start of each separate low under 70 mg/dL in `from ..< to` with an SMB (given at or after
+    /// `from`) in the three hours before it.
+    static func postSMBLows(_ dataset: RheosDataset, from: Date, to: Date) -> [Date] {
+        let smbs = dataset.insulin.filter { $0.kind == "smb" && $0.units > 0 && $0.date >= from }.map(\.date)
+        guard !smbs.isEmpty else { return [] }
+        let glucose = dataset.glucose.filter { $0.mgdl > 0 }.sorted { $0.date < $1.date }
+        var result: [Date] = []
+        var previous: RheosGlucosePoint?
+        for point in glucose {
+            let before = previous
+            previous = point
+            guard point.date >= from, point.date < to, point.mgdl < 70 else { continue }
+            let fresh = before.map { $0.mgdl >= 70 || point.date.timeIntervalSince($0.date) > 30 * 60 } ?? true
+            guard fresh else { continue }
+            if smbs.contains(where: { $0 <= point.date && point.date.timeIntervalSince($0) <= postSMBWindow }) {
+                result.append(point.date)
+            }
+        }
+        return result
+    }
+
+    static func metrics(_ dataset: RheosDataset, from: Date, to: Date) -> RheosTunerMetrics {
+        let values = dataset.glucose.filter { $0.mgdl > 0 && $0.date >= from && $0.date < to }.map(\.mgdl)
+        let count = Double(values.count)
+        func share(_ test: (Double) -> Bool) -> Double {
+            count > 0 ? Double(values.filter(test).count) / count * 100 : 0
+        }
+        return RheosTunerMetrics(
+            readings: values.count,
+            days: max(0, to.timeIntervalSince(from)) / 86400,
+            timeInRange: share { $0 >= 70 && $0 <= 180 },
+            lowPercent: share { $0 < 70 },
+            highPercent: share { $0 > 180 },
+            postSMBLows: postSMBLows(dataset, from: from, to: to).count
+        )
+    }
+
+    /// A change with the three days before it as the comparison.
+    static func change(
+        _ parameter: RheosTunerParameter,
+        old: Double,
+        new: Double,
+        reason: String,
+        dataset: RheosDataset,
+        now: Date
+    ) -> RheosTunerChange {
+        let before = metrics(judged(dataset, now: now), from: now.addingTimeInterval(-lookback), to: now)
+        let measured = before.readings > 0
+        return RheosTunerChange(
+            id: UUID().uuidString,
+            parameter: parameter.rawValue,
+            old: old,
+            new: new,
+            date: now,
+            reason: String(reason.prefix(400)),
+            moreInsulin: moreInsulin(parameter, old: old, new: new),
+            beforeTIR: measured ? before.timeInRange : nil,
+            beforeLowPercent: measured ? before.lowPercent : nil,
+            beforePostSMBLowsPerDay: measured ? before.postSMBLowsPerDay : nil,
+            outcome: "pending"
+        )
+    }
+
+    /// Records a written change. `evaluate` false leaves it out of the keep/revert check.
+    static func applying(_ change: RheosTunerChange, to state: RheosTunerState, evaluate: Bool, calendar: Calendar) -> RheosTunerState {
+        var copy = state
+        var entry = change
+        if !evaluate { entry.outcome = "manual" }
+        var baselines = copy.baselines ?? [:]
+        if baselines[entry.parameter] == nil { baselines[entry.parameter] = entry.old }
+        copy.baselines = baselines
+        copy.lastChangeDay = dayKey(entry.date, calendar: calendar)
+        if evaluate { copy.pending = entry }
+        copy.history = trimmed((copy.history ?? []) + [entry])
+        return copy
+    }
+
+    /// Closes the change under evaluation. A revert or undo counts as the day's change.
+    static func resolving(
+        _ state: RheosTunerState,
+        outcome: String,
+        note: String,
+        now: Date,
+        countsAsChange: Bool,
+        calendar: Calendar
+    ) -> RheosTunerState {
+        var copy = state
+        if countsAsChange { copy.lastChangeDay = dayKey(now, calendar: calendar) }
+        guard var pending = copy.pending else { return copy }
+        pending.outcome = outcome
+        pending.decidedAt = now
+        pending.note = String(note.prefix(300))
+        copy.pending = nil
+        var history = copy.history ?? []
+        if let index = history.lastIndex(where: { $0.id == pending.id }) {
+            history[index] = pending
+        } else {
+            history.append(pending)
+        }
+        copy.history = trimmed(history)
+        return copy
+    }
+
+    static func trimmed(_ history: [RheosTunerChange]) -> [RheosTunerChange] {
+        history.count > 60 ? Array(history.suffix(60)) : history
+    }
+
+    static func recentlyReverted(_ parameter: RheosTunerParameter, moreInsulin: Bool, history: [RheosTunerChange], now: Date) -> Bool {
+        history.contains { change in
+            change.parameter == parameter.rawValue && change.moreInsulin == moreInsulin
+                && ["reverted", "autoReverted", "undone"].contains(change.outcome ?? "")
+                && now.timeIntervalSince(change.decidedAt ?? change.date) < 7 * 86400
+        }
+    }
+
+    /// The next step. The caller writes nothing while Handy-frei or an override runs, and only in
+    /// Scharf with the tuner switched on.
+    static func decide(
+        state: RheosTunerState,
+        dataset: RheosDataset,
+        values: [RheosTunerParameter: Double],
+        dynamicISF: Bool,
+        sigmoid: Bool,
+        now: Date,
+        calendar: Calendar
+    ) -> Decision {
+        let judgedSet = judged(dataset, now: now)
+        if let pending = state.pending {
+            if pending.moreInsulin, let low = postSMBLows(dataset, from: pending.date, to: now).first {
+                return .revert(
+                    pending,
+                    "Tief unter 70 mg/dL um \(clock(low, calendar: calendar)), innerhalb von 3 h nach einem SMB. Sofort zurück.",
+                    automatic: true
+                )
+            }
+            let age = now.timeIntervalSince(pending.date)
+            guard age >= evaluationDelay else {
+                return .idle("Die letzte Änderung wird frühestens nach einem Tag bewertet.")
+            }
+            let after = metrics(judgedSet, from: pending.date, to: now)
+            guard after.readings >= 144 else {
+                if age >= stuckLimit {
+                    return .revert(pending, "Eine Woche lang zu wenig Werte außerhalb von Overrides. Zurück zum alten Wert.", automatic: false)
+                }
+                return .idle("Seit der letzten Änderung zu wenig Werte außerhalb von Overrides. Bewertung später.")
+            }
+            var worse: [String] = []
+            if let before = pending.beforeLowPercent, after.lowPercent > before + 1 {
+                worse.append(String(format: "unter 70 %.1f %% statt %.1f %%", after.lowPercent, before))
+            }
+            if let before = pending.beforeTIR, after.timeInRange < before - 3 {
+                worse.append(String(format: "TIR %.0f %% statt %.0f %%", after.timeInRange, before))
+            }
+            if let before = pending.beforePostSMBLowsPerDay, after.postSMBLowsPerDay > before + 0.25 {
+                worse.append(String(format: "Tiefs nach SMB %.1f statt %.1f pro Tag", after.postSMBLowsPerDay, before))
+            }
+            if !worse.isEmpty {
+                return .revert(pending, "Nach der Änderung schlechter: \(worse.joined(separator: ", ")). Zurück.", automatic: false)
+            }
+            return .keep(pending, String(
+                format: "Behalten: TIR %.0f %%, unter 70 %.1f %%, Tiefs nach SMB %d.",
+                after.timeInRange, after.lowPercent, after.postSMBLows
+            ))
+        }
+        guard state.lastChangeDay != dayKey(now, calendar: calendar) else {
+            return .idle("Heute gab es schon eine Änderung. Höchstens eine pro Tag.")
+        }
+        let recent = metrics(judgedSet, from: now.addingTimeInterval(-lookback), to: now)
+        guard recent.readings >= 400 else {
+            return .idle("Zu wenig Werte der letzten 3 Tage außerhalb von Overrides. Keine Änderung.")
+        }
+        let summary = String(
+            format: "TIR %.0f %%, unter 70 %.1f %%, über 180 %.0f %%, Tiefs nach SMB %d in 3 Tagen",
+            recent.timeInRange, recent.lowPercent, recent.highPercent, recent.postSMBLows
+        )
+        let safer = recent.postSMBLows >= 2 || recent.lowPercent >= 4
+        let stronger = !safer && recent.postSMBLows == 0 && recent.lowPercent < 2 && recent.highPercent >= 25
+        guard safer || stronger else { return .idle("Stabil: \(summary). Keine Änderung.") }
+        var order: [RheosTunerParameter] = safer
+            ? [.smbDeliveryRatio, .maxSMBMinutes, .maxUAMMinutes, .threshold]
+            : [.maxSMBMinutes, .maxUAMMinutes, .smbDeliveryRatio]
+        if dynamicISF { order.append(sigmoid ? .adjustmentFactorSigmoid : .adjustmentFactor) }
+        if stronger, recent.lowPercent < 1 { order.append(.threshold) }
+        let reason = (safer ? "Weniger Insulin: " : "Etwas mehr Insulin: ") + summary + "."
+        var capped: (parameter: RheosTunerParameter, old: Double, new: Double)?
+        for parameter in order {
+            guard let old = values[parameter], old.isFinite else { continue }
+            if recentlyReverted(parameter, moreInsulin: stronger, history: state.history ?? [], now: now) { continue }
+            let direction: Double = parameter.higherGivesMoreInsulin == stronger ? 1 : -1
+            let new = parameter.clamped(old + direction * parameter.step)
+            guard (new - old) * direction > 1e-9 else { continue }
+            let baseline = state.baselines?[parameter.rawValue] ?? old
+            if beyondCap(new, baseline: baseline) {
+                if capped == nil { capped = (parameter, old, new) }
+                continue
+            }
+            return .change(parameter, old: old, new: new, reason: reason)
+        }
+        if let capped {
+            return .beyondCap(capped.parameter, old: capped.old, new: capped.new, reason: reason)
+        }
+        return .idle("\(summary). Jede Stellschraube ist am Rand oder wurde gerade zurückgenommen.")
+    }
+}

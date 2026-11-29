@@ -26,6 +26,7 @@ struct RheosSuggestionsView: View {
     @State private var estimateTask: Task<Void, Never>?
     @State private var estimateID = UUID()
     @State private var suggestions: [RheosChatSuggestion] = []
+    @State private var cardToken = 0
     @State private var siteName = ""
     @State private var care = RheosCareReport(
         patchCheck: nil,
@@ -253,27 +254,35 @@ struct RheosSuggestionsView: View {
                             )
                             answer = "\(result.text)\n\nQuelle: \(result.source)"
                             suggestions = result.suggestions
+                            _ = await coordinator?.proposeChatActions(
+                                question: question,
+                                modelKinds: result.suggestions.map(\.kind)
+                            )
+                            cardToken += 1
                         }
                     }
                     }
                     if !answer.isEmpty {
                         Text(answer).font(.footnote)
                     }
+                    // Overrides from the chat start only through a time-boxed card below; a model
+                    // suggestion here is only noted.
                     ForEach(suggestions) { suggestion in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(suggestion.text).font(.footnote)
-                            Button("Bestätigen") {
+                            Button("Notieren") {
                                 Task {
                                     let confirmed = await coordinator?.confirmKind(
                                         kind: suggestion.kind,
                                         note: suggestion.text,
-                                        startPreset: true
+                                        startPreset: false
                                     )
                                     status = confirmed ?? ""
                                 }
                             }
                         }
                     }
+                    RheosActionCards(resolver: resolver, token: cardToken)
                 }
             } else {
                 Section {
@@ -525,5 +534,61 @@ struct RheosSuggestionsView: View {
 
     private func calendarHour(_ date: Date) -> Int {
         Calendar.current.component(.hour, from: date)
+    }
+}
+
+/// The open chat cards: Rheos proposes, the person decides. A card runs only on „Bestätigen“;
+/// „Abbrechen“ changes nothing. `token` changes after each chat answer so the list reloads.
+struct RheosActionCards: View {
+    let resolver: Resolver
+    var token: Int = 0
+
+    @State private var actions: [RheosChatAction] = []
+    @State private var status = ""
+    @State private var busy = false
+
+    var body: some View {
+        Group {
+            ForEach(actions) { action in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(action.title).font(.subheadline)
+                    Text(action.detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Bestätigen") { decide(action, confirm: true) }
+                            .buttonStyle(.borderedProminent)
+                        Button("Abbrechen") { decide(action, confirm: false) }
+                            .buttonStyle(.bordered)
+                    }
+                    .disabled(busy)
+                }
+            }
+            if !status.isEmpty {
+                Text(status).font(.footnote)
+            }
+        }
+        .onAppear(perform: reload)
+        .onChange(of: token) { _, _ in reload() }
+    }
+
+    private func reload() {
+        actions = resolver.resolve(RheosCoordinator.self)?.openChatActions() ?? []
+    }
+
+    private func decide(_ action: RheosChatAction, confirm: Bool) {
+        guard confirm else {
+            status = resolver.resolve(RheosCoordinator.self)?.cancelChatAction(id: action.id)
+                ?? "Rheos ist nicht erreichbar. Nichts geändert."
+            reload()
+            return
+        }
+        busy = true
+        Task {
+            let text = await resolver.resolve(RheosCoordinator.self)?.confirmChatAction(id: action.id)
+            status = text ?? "Rheos ist nicht erreichbar. Nichts geändert."
+            busy = false
+            reload()
+        }
     }
 }

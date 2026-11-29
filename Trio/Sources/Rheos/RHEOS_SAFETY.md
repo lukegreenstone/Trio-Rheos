@@ -93,6 +93,15 @@ Rheos adds only notes and local notifications whose identifiers start with `rheo
 
 None of these write insulin, carbs, targets, or limits.
 
+## Chat cards, preset suggestions and the settings tuner
+
+These are the only Rheos paths that write a Trio override, preset or setting. None gives a bolus, and every one is refused while Handy-frei runs (`RheosCoordinator.handyFreiRunning`).
+
+- Chat cards (`RheosChatIntent`, `RheosChatCards`): a wish like „ich bin heute krank“ or „Wochenende Wanderschaft“ is found locally (preset meanings, duration, optional percent); a preset kind the language model suggests can also make a card. The app builds the card; model text never runs anything. „Bestätigen“ starts a non-preset copy of the saved preset through `AdjustmentManager`, always 50–130 % and time-boxed (default 24 h, at most 72 h, a weekday or „Wochenende“ means 20:00 that day). The preset itself is not changed. Override cards go stale after 6 h. The language model's own suggestion buttons only note.
+- Preset suggestions (`RheosPresetSuggestions`): from the per-preset outcomes, a preset that often ends low gets a card for 10 % less, one that stays high without lows 10 % more; an override started by hand three times in 30 days without a preset gets a card to save it. Only after „Bestätigen“, never while an override runs, only when the preset still has the value the card was built on. A declined card is not repeated for a week.
+- Settings tuner (`RheosTuner`, off until switched on in the Protokoll, Scharf only): Max SMB / UAM minutes ±5, SMB delivery ratio ±0.05, threshold ±2 mg/dL, Dynamic ISF factor ±0.05, inside Trio's picker limits, written through `SettingsManager.preferences`. At most one change a day across everything. Judged after at least a day against the three days before (TIR, lows, lows after SMB), override periods plus 4 h left out; kept or reverted. A change toward more insulin is reverted at the next refresh after a low under 70 mg/dL within 3 h after an SMB. Beyond ±30 % of the value the tuner started from only via a chat card. Sigmoid / logarithmic only via a chat card. Nothing is written while an override runs; a due revert then waits until it ended. A value changed by hand in Trio is left alone.
+- Every start, preset change, new preset, tuner change and revert goes into the Protokoll with undo (newest of each kind).
+
 ## Körperdaten
 
 Settings → Rheos → Körperdaten stores age, sex, weight, height, body fat and muscle mass in `rheos-state.json`, with a history of each change. Apple Health can fill empty fields from weight, height, body fat, lean mass, sex and date of birth. A field you type is kept when Health is read again. Health’s lean mass is labelled as lean mass, not skeletal muscle.

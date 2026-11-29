@@ -1932,6 +1932,170 @@ final class RheosCoreTests: XCTestCase {
         XCTAssertEqual(RheosPilot.mgdlISF(40, profile: nil), 40, accuracy: 0.001)
     }
 
+    // MARK: Chat cards, preset suggestions, tuner
+
+    func testChatIntentProposesTimeBoxedOverrides() {
+        // 2026-01-09 is a Friday.
+        let now = date(day: 9, hour: 10)
+        let sick = RheosChatIntent.overrideRequest(in: "Ich bin heute krank", now: now, calendar: calendar)
+        XCTAssertEqual(sick?.concept, .krank)
+        XCTAssertEqual(sick?.minutes, 24 * 60)
+        XCTAssertNil(sick?.percent)
+
+        let hike = RheosChatIntent.overrideRequest(in: "Wochenende Wanderschaft 60 %", now: now, calendar: calendar)
+        XCTAssertEqual(hike?.concept, .sport)
+        XCTAssertEqual(hike?.percent, 60)
+        XCTAssertEqual(hike?.ends, date(day: 11, hour: 20))
+
+        let long = RheosChatIntent.overrideRequest(in: "Krank für 5 Tage", now: now, calendar: calendar)
+        XCTAssertEqual(long?.minutes, 72 * 60)
+        XCTAssertEqual(long?.clipped, true)
+        XCTAssertEqual(RheosChatIntent.overrideRequest(in: "Sport 3 h", now: now, calendar: calendar)?.minutes, 180)
+        XCTAssertEqual(RheosChatIntent.overrideRequest(in: "Sport bis Freitag", now: now, calendar: calendar)?.ends, date(day: 9, hour: 20))
+
+        XCTAssertNil(RheosChatIntent.overrideRequest(in: "Ich bin nicht krank", now: now, calendar: calendar))
+        XCTAssertNil(RheosChatIntent.overrideRequest(in: "Wie lief Sport letzte Woche?", now: now, calendar: calendar))
+        XCTAssertNil(RheosChatIntent.overrideRequest(in: "Was soll ich essen?", now: now, calendar: calendar))
+
+        XCTAssertEqual(RheosChatIntent.percent(in: "Krank 150 %"), 130)
+        XCTAssertEqual(RheosChatIntent.percent(in: "Sport 40%"), 50)
+
+        guard let sick else { return XCTFail("expected a request") }
+        let card = RheosChatCards.startOverride(sick, presetName: "Krank", presetPercent: 150, now: now, calendar: calendar)
+        XCTAssertEqual(card.kind, RheosChatActionKind.startOverride.rawValue)
+        XCTAssertEqual(card.percent, 130)
+        XCTAssertTrue(card.detail.contains("Kein Bolus"))
+        XCTAssertTrue(card.isCurrent(now: now))
+        XCTAssertFalse(card.isCurrent(now: now.addingTimeInterval(7 * 3600)))
+        var cancelled = card
+        cancelled.status = "cancelled"
+        XCTAssertFalse(cancelled.isCurrent(now: now))
+    }
+
+    func testFormulaSwitchOnlyWithAnExplicitWish() {
+        XCTAssertEqual(RheosChatIntent.formulaRequest(in: "Stell Dynamic ISF auf Sigmoid um"), true)
+        XCTAssertEqual(RheosChatIntent.formulaRequest(in: "bitte von sigmoid auf logarithmisch wechseln"), false)
+        XCTAssertNil(RheosChatIntent.formulaRequest(in: "Was ist Sigmoid?"))
+    }
+
+    func testPresetSuggestionsFromOutcomes() {
+        let now = date(day: 20, hour: 12)
+        let lowSport = RheosPresetOutcome(
+            key: "sport", name: "Sport", runs: 4, hours: 8, timeInRange: 80, lowPercent: 6, lows: 3,
+            meanGlucose: 110, insulinPerHour: 0.5, insulinNeedRatio: 0.8, updatedAt: now
+        )
+        let presets = [RheosPresetInfo(name: "Sport", percent: 80)]
+        let proposals = RheosPresetSuggestions.proposals(outcomes: [lowSport], presets: presets, adjustments: [], recent: [], now: now)
+        XCTAssertEqual(proposals.count, 1)
+        XCTAssertEqual(proposals.first?.kind, .presetAdjust)
+        XCTAssertEqual(proposals.first?.percent, 70)
+        XCTAssertEqual(proposals.first?.oldPercent, 80)
+        XCTAssertTrue(proposals.first?.title.contains("oft tief") == true)
+
+        // Declined yesterday: not proposed again this week.
+        guard let first = proposals.first else { return XCTFail("expected a proposal") }
+        var declined = RheosChatCards.preset(first, now: now.addingTimeInterval(-86400))
+        declined.status = "cancelled"
+        declined.decidedAt = now.addingTimeInterval(-86400)
+        XCTAssertTrue(RheosPresetSuggestions.proposals(
+            outcomes: [lowSport], presets: presets, adjustments: [], recent: [declined], now: now
+        ).isEmpty)
+
+        // Started by hand three times without a preset: save it as one.
+        let runs = (0 ..< 3).map { index in
+            RheosAdjustmentInterval(
+                id: "r\(index)", name: "Garten", kind: "overrideRun",
+                start: date(day: 10 + index, hour: 9), end: date(day: 10 + index, hour: 11), percent: 80
+            )
+        }
+        let fresh = RheosPresetSuggestions.proposals(outcomes: [], presets: [], adjustments: runs, recent: [], now: now)
+        XCTAssertEqual(fresh.first?.kind, .presetNew)
+        XCTAssertEqual(fresh.first?.name, "Garten")
+        XCTAssertEqual(fresh.first?.percent, 80)
+        XCTAssertEqual(fresh.first?.minutes, 120)
+    }
+
+    func testTunerStepsOnceAndRevertsAfterPostSMBLow() {
+        let now = date(day: 20, hour: 12)
+        var dataset = RheosDataset()
+        dataset.glucose = tunerGlucose(from: now.addingTimeInterval(-3 * 86400), to: now)
+        let values: [RheosTunerParameter: Double] = [
+            .maxSMBMinutes: 30, .maxUAMMinutes: 30, .smbDeliveryRatio: 0.5, .threshold: 60,
+            .adjustmentFactor: 0.8, .adjustmentFactorSigmoid: 0.5, .sigmoid: 0
+        ]
+        func decide(_ state: RheosTunerState, _ data: RheosDataset, at time: Date) -> RheosTuner.Decision {
+            RheosTuner.decide(state: state, dataset: data, values: values, dynamicISF: false, sigmoid: false, now: time, calendar: calendar)
+        }
+        guard case let .change(parameter, old, new, _) = decide(RheosTunerState(), dataset, at: now) else {
+            return XCTFail("expected one step")
+        }
+        XCTAssertEqual(parameter, .maxSMBMinutes)
+        XCTAssertEqual(old, 30)
+        XCTAssertEqual(new, 35)
+        let change = RheosTuner.change(parameter, old: old, new: new, reason: "test", dataset: dataset, now: now)
+        XCTAssertTrue(change.moreInsulin)
+        var state = RheosTuner.applying(change, to: RheosTunerState(), evaluate: true, calendar: calendar)
+        XCTAssertEqual(state.baselines?["maxSMBMinutes"], 30)
+
+        guard case .idle = decide(state, dataset, at: now.addingTimeInterval(3600)) else {
+            return XCTFail("a change is judged after a day at the earliest")
+        }
+
+        var later = dataset
+        later.insulin.append(RheosInsulinEvent(date: now.addingTimeInterval(3600), units: 0.5, kind: "smb"))
+        later.glucose.append(RheosGlucosePoint(date: now.addingTimeInterval(3 * 3600), mgdl: 62))
+        guard case let .revert(_, _, automatic) = decide(state, later, at: now.addingTimeInterval(4 * 3600)) else {
+            return XCTFail("a low after an SMB reverts at once")
+        }
+        XCTAssertTrue(automatic)
+        state = RheosTuner.resolving(
+            state, outcome: "autoReverted", note: "", now: now.addingTimeInterval(4 * 3600), countsAsChange: true, calendar: calendar
+        )
+        XCTAssertNil(state.pending)
+        guard case .idle = decide(state, later, at: now.addingTimeInterval(5 * 3600)) else {
+            return XCTFail("at most one change a day")
+        }
+    }
+
+    func testTunerAsksBeyondThirtyPercent() {
+        let now = date(day: 20, hour: 12)
+        var dataset = RheosDataset()
+        dataset.glucose = tunerGlucose(from: now.addingTimeInterval(-3 * 86400), to: now)
+        var state = RheosTunerState()
+        state.baselines = ["maxSMBMinutes": 30, "maxUAMMinutes": 30, "smbDeliveryRatio": 0.5]
+        let values: [RheosTunerParameter: Double] = [.maxSMBMinutes: 40, .maxUAMMinutes: 40, .smbDeliveryRatio: 0.65, .threshold: 60]
+        let decision = RheosTuner.decide(
+            state: state, dataset: dataset, values: values, dynamicISF: false, sigmoid: false, now: now, calendar: calendar
+        )
+        guard case let .beyondCap(parameter, old, new, _) = decision else { return XCTFail("expected a chat proposal") }
+        XCTAssertEqual(parameter, .maxSMBMinutes)
+        XCTAssertEqual(old, 40)
+        XCTAssertEqual(new, 45)
+        XCTAssertTrue(RheosTuner.beyondCap(40, baseline: 30))
+        XCTAssertFalse(RheosTuner.beyondCap(39, baseline: 30))
+        XCTAssertEqual(RheosTunerParameter.smbDeliveryRatio.clamped(0.75), 0.7)
+        XCTAssertEqual(RheosTunerParameter.maxSMBMinutes.clamped(12), 15)
+    }
+
+    func testOlderChangeRecordsStillDecode() throws {
+        let json = #"{"id":"a","date":0,"kind":"factors","what":"","old":"","new":"","reason":""}"#
+        let record = try JSONDecoder().decode(RheosChangeRecord.self, from: Data(json.utf8))
+        XCTAssertNil(record.parameter)
+        XCTAssertNil(record.presetID)
+    }
+
+    private func tunerGlucose(from start: Date, to end: Date) -> [RheosGlucosePoint] {
+        var points: [RheosGlucosePoint] = []
+        var cursor = start
+        var index = 0
+        while cursor < end {
+            points.append(RheosGlucosePoint(date: cursor, mgdl: index % 3 == 0 ? 210 : 140))
+            cursor = cursor.addingTimeInterval(300)
+            index += 1
+        }
+        return points
+    }
+
     private func stableGlucose(days: ClosedRange<Int>, invertFrom: Int? = nil) -> [RheosGlucosePoint] {
         var points: [RheosGlucosePoint] = []
         for day in days {

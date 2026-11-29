@@ -1,3 +1,4 @@
+import CoreData
 import Foundation
 import HealthKit
 import LoopKit
@@ -287,6 +288,11 @@ final class RheosCoordinator {
                 recordFactorChange(from: before, to: .identity, reason: decision.reason, undoable: false, now: now)
             }
         }
+        // Preset suggestions from the per-preset outcomes become chat cards; nothing changes
+        // before „Bestätigen“. The tuner writes at most one Trio setting a day, never while
+        // Handy-frei or an override runs.
+        await refreshPresetSuggestions(now: now)
+        await runTuner(dataset: dataset, now: now)
     }
 
     // MARK: Protokoll
@@ -390,6 +396,8 @@ final class RheosCoordinator {
             next.changeLog = markUndone(next.changeLog, id: id, now: now, record: record)
             RheosStore.shared.saveDocument(next)
             return "Altes Basalprofil wieder in Trio und an der Pumpe. Kein Bolus."
+        case "override", "preset", "presetNew", "tuner":
+            return await undoCardChange(record, now: now)
         default:
             return "Diese Änderung lässt sich nicht rückgängig machen."
         }
@@ -1199,5 +1207,773 @@ final class RheosCoordinator {
                 bandMaximum: RheosReference.defaultMaximumMultiplier
             )
         )
+    }
+}
+
+// MARK: - Chat cards, preset suggestions and the settings tuner
+
+/// An override row Rheos wrote in Core Data.
+private struct RheosWrittenRow {
+    let objectID: NSManagedObjectID
+    let id: String
+    let name: String
+}
+
+private enum RheosRowWrite {
+    case done(RheosWrittenRow)
+    case failed(String)
+}
+
+/// Chat cards run only after „Bestätigen“, through Trio's own override API (`AdjustmentManager`)
+/// and settings storage (`SettingsManager`). Nothing here gives a bolus, and nothing writes while
+/// Handy-frei runs on the watch.
+extension RheosCoordinator {
+    static let tunerEnabledKey = "rheos.tuner.enabled"
+
+    /// The tuner only runs when the person switched it on (Protokoll screen), and only in Scharf.
+    static var tunerEnabled: Bool {
+        UserDefaults.standard.bool(forKey: tunerEnabledKey)
+    }
+
+    // MARK: Cards
+
+    func openChatActions(now: Date = Date()) -> [RheosChatAction] {
+        (RheosStore.shared.loadDocument().chatActions ?? []).filter { $0.isCurrent(now: now) }
+    }
+
+    func tunerState() -> RheosTunerState? {
+        RheosStore.shared.loadDocument().tuner
+    }
+
+    /// Cards for one chat message: an override wish found locally, or a preset kind the language
+    /// model suggested, and a Dynamic ISF formula switch. This only proposes.
+    @discardableResult
+    func proposeChatActions(question: String, modelKinds: [String] = []) async -> [RheosChatAction] {
+        let now = Date()
+        let calendar = Calendar.current
+        var cards: [RheosChatAction] = []
+        var request = RheosChatIntent.overrideRequest(in: question, now: now, calendar: calendar)
+        if request == nil, !RheosChatIntent.isBlocked(question),
+           let concept = modelKinds.lazy.compactMap({ RheosPresetMeaning.concept(forKind: $0) }).first {
+            request = RheosChatIntent.request(concept: concept, text: question, now: now, calendar: calendar)
+        }
+        if let request {
+            let presets = await overridePresetInfos()
+            let preset = RheosPresetMeaning.best(in: presets, name: request.concept.presetName, key: { $0.name })
+            cards.append(RheosChatCards.startOverride(
+                request,
+                presetName: preset?.name ?? request.concept.presetName,
+                presetPercent: preset?.percent,
+                now: now,
+                calendar: calendar
+            ))
+        }
+        if let sigmoid = RheosChatIntent.formulaRequest(in: question),
+           let preferences = resolver.resolve(SettingsManager.self)?.preferences,
+           preferences.sigmoid != sigmoid {
+            cards.append(RheosChatCards.formula(
+                sigmoid: sigmoid,
+                currentSigmoid: preferences.sigmoid,
+                dynamicISFOn: preferences.useNewFormula,
+                now: now
+            ))
+        }
+        guard !cards.isEmpty else { return openChatActions(now: now) }
+        var state = RheosStore.shared.loadDocument()
+        var list = state.chatActions ?? []
+        // A newer wish replaces the open override or formula card before it.
+        let replaced = Set(cards.map(\.kind))
+        for index in list.indices where list[index].isOpen && replaced.contains(list[index].kind) {
+            list[index].status = "cancelled"
+            list[index].decidedAt = now
+            list[index].result = "Durch eine neuere Karte ersetzt."
+        }
+        list.append(contentsOf: cards)
+        state.chatActions = Self.trimmedActions(list)
+        RheosStore.shared.saveDocument(state)
+        return openChatActions(now: now)
+    }
+
+    func cancelChatAction(id: String) -> String {
+        var state = RheosStore.shared.loadDocument()
+        guard var list = state.chatActions, let index = list.firstIndex(where: { $0.id == id && $0.isOpen }) else {
+            return "Diese Karte ist nicht mehr offen. Nichts geändert."
+        }
+        list[index].status = "cancelled"
+        list[index].decidedAt = Date()
+        list[index].result = "Abgebrochen."
+        state.chatActions = list
+        RheosStore.shared.saveDocument(state)
+        return "Abgebrochen. Nichts geändert."
+    }
+
+    /// Runs one card. Refused while Handy-frei runs; then the card stays open.
+    func confirmChatAction(id: String) async -> String {
+        guard !Self.handyFreiRunning else { return Self.handyFreiRefusal }
+        let now = Date()
+        guard let action = openChatActions(now: now).first(where: { $0.id == id }) else {
+            return "Diese Karte ist nicht mehr offen oder abgelaufen. Nichts geändert."
+        }
+        let outcome: (done: Bool, text: String)
+        switch RheosChatActionKind(rawValue: action.kind) {
+        case .startOverride?:
+            outcome = await startCardOverride(action, now: now)
+        case .presetAdjust?:
+            outcome = await adjustPreset(action, now: now)
+        case .presetNew?:
+            outcome = await createPreset(action, now: now)
+        case .tunerLimit?, .formula?:
+            outcome = await applyTunerCard(action, now: now)
+        case nil:
+            outcome = (false, "Unbekannte Karte. Nichts geändert.")
+        }
+        if outcome.done {
+            var state = RheosStore.shared.loadDocument()
+            if var list = state.chatActions, let index = list.firstIndex(where: { $0.id == id }) {
+                list[index].status = "confirmed"
+                list[index].decidedAt = now
+                list[index].result = outcome.text
+                state.chatActions = list
+                RheosStore.shared.saveDocument(state)
+            }
+        }
+        return outcome.text
+    }
+
+    private static func trimmedActions(_ list: [RheosChatAction]) -> [RheosChatAction] {
+        list.count > 100 ? Array(list.suffix(100)) : list
+    }
+
+    private func addCards(_ cards: [RheosChatAction]) {
+        guard !cards.isEmpty else { return }
+        var state = RheosStore.shared.loadDocument()
+        state.chatActions = Self.trimmedActions((state.chatActions ?? []) + cards)
+        RheosStore.shared.saveDocument(state)
+    }
+
+    private func appendChange(_ record: RheosChangeRecord) {
+        var state = RheosStore.shared.loadDocument()
+        state.changeLog = RheosChangeLog.appending(state.changeLog, record)
+        RheosStore.shared.saveDocument(state)
+    }
+
+    private func saveUndone(_ record: RheosChangeRecord, now: Date) {
+        var state = RheosStore.shared.loadDocument()
+        state.changeLog = markUndone(state.changeLog, id: record.id, now: now, record: record)
+        RheosStore.shared.saveDocument(state)
+    }
+
+    // MARK: Overrides
+
+    /// A time-boxed override: a non-preset copy of the saved preset with the card's percent and
+    /// duration, so the preset itself stays as it is. Started through `AdjustmentManager`.
+    private func startCardOverride(_ action: RheosChatAction, now: Date) async -> (done: Bool, text: String) {
+        guard let manager = resolver.resolve(AdjustmentManager.self) else {
+            return (false, "Die Trio-Anpassungen sind nicht erreichbar. Nichts gestartet.")
+        }
+        let ends = action.ends ?? now.addingTimeInterval((action.minutes ?? RheosChatIntent.defaultMinutes) * 60)
+        let minutes = min(ends.timeIntervalSince(now) / 60, RheosChatIntent.maximumMinutes).rounded()
+        guard minutes >= 15 else { return (false, "Die Zeit dieser Karte ist fast vorbei. Nichts gestartet.") }
+        let percent = RheosChatIntent.clampPercent(action.percent ?? 100)
+        let name = action.presetName ?? "Rheos"
+        let previous = await activeOverrideRow()?.name
+        guard let row = await insertTimedOverride(name: name, percent: percent, minutes: minutes, now: now) else {
+            return (false, "Das Override konnte nicht angelegt werden. Nichts gestartet.")
+        }
+        do {
+            let outcome = try await manager.activateOverride(.objectID(row.objectID), source: .app)
+            remember(name: row.name, outcome: outcome, now: now)
+        } catch {
+            await deleteOverrideRow(row.objectID)
+            return (false, "Override „\(row.name)“ konnte nicht starten. \(error.localizedDescription)")
+        }
+        let end = RheosChatIntent.endText(now.addingTimeInterval(minutes * 60), calendar: .current)
+        let percentText = RheosChatIntent.percentText(percent)
+        appendChange(RheosChangeRecord(
+            id: UUID().uuidString,
+            date: now,
+            kind: "override",
+            what: "Override „\(row.name)“",
+            old: previous.map { "„\($0)“ lief" } ?? "kein Override",
+            new: "\(percentText) bis \(end)",
+            reason: "Im Chat bestätigt: \(action.title)",
+            undoable: true,
+            newValue: percent,
+            presetID: row.id,
+            presetName: row.name
+        ))
+        return (true, "Override „\(row.name)“ \(percentText) läuft bis \(end) und endet von selbst. Kein Bolus.")
+    }
+
+    /// The running override (enabled and not past its duration), if any.
+    private func activeOverrideRow() async -> (id: String?, name: String)? {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "rheosActiveOverride"
+        let now = Date()
+        return await context.perform { () -> (id: String?, name: String)? in
+            let request: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            request.predicate = NSPredicate.lastActiveOverride
+            request.sortDescriptors = [NSSortDescriptor(key: "date", ascending: false)]
+            let rows = (try? context.fetch(request)) ?? []
+            let live = rows.first { row in
+                guard let start = row.date else { return false }
+                if row.indefinite { return true }
+                let minutes = row.duration?.doubleValue ?? 0
+                return minutes <= 0 || start.addingTimeInterval(minutes * 60) > now
+            }
+            guard let live else { return nil }
+            return (id: live.id, name: live.name ?? "Override")
+        }
+    }
+
+    private func overridePresetInfos() async -> [RheosPresetInfo] {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "rheosPresetInfos"
+        return await context.perform { () -> [RheosPresetInfo] in
+            let request: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            request.predicate = NSPredicate.allOverridePresets
+            request.sortDescriptors = [NSSortDescriptor(key: "orderPosition", ascending: true)]
+            let rows = (try? context.fetch(request)) ?? []
+            return rows.compactMap { row -> RheosPresetInfo? in
+                guard let name = row.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+                return RheosPresetInfo(name: name, percent: row.percentage)
+            }
+        }
+    }
+
+    private func insertTimedOverride(name: String, percent: Double, minutes: Double, now: Date) async -> RheosWrittenRow? {
+        guard !Self.handyFreiRunning else { return nil }
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "rheosChatOverride"
+        return await context.perform { () -> RheosWrittenRow? in
+            let request: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            request.predicate = NSPredicate.allOverridePresets
+            request.sortDescriptors = [NSSortDescriptor(key: "orderPosition", ascending: true)]
+            let presets = (try? context.fetch(request)) ?? []
+            let preset = RheosPresetMeaning.best(in: presets, name: name, key: { $0.name })
+            let row = OverrideStored(context: context)
+            let id = UUID().uuidString
+            row.id = id
+            row.name = preset?.name ?? name
+            row.isPreset = false
+            row.enabled = false
+            row.date = now
+            row.duration = NSDecimalNumber(value: minutes)
+            row.indefinite = false
+            row.percentage = percent
+            row.isUploadedToNS = false
+            if let preset {
+                RheosCoordinator.copyOverrideFlags(from: preset, to: row)
+            } else {
+                RheosCoordinator.defaultOverrideFlags(row)
+            }
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+                return nil
+            }
+            return RheosWrittenRow(objectID: row.objectID, id: id, name: row.name ?? name)
+        }
+    }
+
+    /// Removes a row Rheos created when the start failed. Never an enabled row.
+    private func deleteOverrideRow(_ objectID: NSManagedObjectID) async {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "rheosChatOverrideCleanup"
+        await context.perform {
+            guard let row = try? context.existingObject(with: objectID) as? OverrideStored, !row.enabled else { return }
+            context.delete(row)
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+            }
+        }
+    }
+
+    private static func copyOverrideFlags(from source: OverrideStored, to row: OverrideStored) {
+        row.isf = source.isf
+        row.cr = source.cr
+        row.isfAndCr = source.isfAndCr
+        row.smbIsOff = source.smbIsOff
+        row.smbIsScheduledOff = source.smbIsScheduledOff
+        row.start = source.start
+        row.end = source.end
+        row.target = source.target
+        row.advancedSettings = source.advancedSettings
+        row.smbMinutes = source.smbMinutes
+        row.uamMinutes = source.uamMinutes
+    }
+
+    /// Trio's own defaults for a new override: percent on basal, ISF and carb ratio, no target.
+    private static func defaultOverrideFlags(_ row: OverrideStored) {
+        row.isf = true
+        row.cr = true
+        row.isfAndCr = true
+        row.smbIsOff = false
+        row.smbIsScheduledOff = false
+        row.target = 0
+        row.advancedSettings = false
+    }
+
+    // MARK: Presets
+
+    /// Writes the percent of a saved preset, only when it still has the value the card was built
+    /// on, and never while it runs.
+    private func writePresetPercent(id: String?, name: String, expected: Double, to percent: Double) async -> RheosRowWrite {
+        guard !Self.handyFreiRunning else { return .failed(Self.handyFreiRefusal) }
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "rheosPresetPercent"
+        return await context.perform { () -> RheosRowWrite in
+            let request: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            request.predicate = NSPredicate.allOverridePresets
+            request.sortDescriptors = [NSSortDescriptor(key: "orderPosition", ascending: true)]
+            let rows = (try? context.fetch(request)) ?? []
+            let found: OverrideStored?
+            if let id {
+                found = rows.first { $0.id == id }
+            } else {
+                found = RheosPresetMeaning.best(in: rows, name: name, key: { $0.name })
+            }
+            guard let row = found else { return .failed("Preset „\(name)“ nicht gefunden. Nichts geändert.") }
+            let label = row.name ?? name
+            guard !row.enabled else { return .failed("Preset „\(label)“ läuft gerade. Nichts geändert.") }
+            guard abs(row.percentage - expected) < 0.5 else {
+                return .failed("Preset „\(label)“ steht inzwischen auf \(RheosChatIntent.percentText(row.percentage)). Nichts geändert.")
+            }
+            row.percentage = percent
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+                return .failed("Das Preset konnte nicht gespeichert werden. Nichts geändert.")
+            }
+            return .done(RheosWrittenRow(objectID: row.objectID, id: row.id ?? "", name: label))
+        }
+    }
+
+    private func adjustPreset(_ action: RheosChatAction, now: Date) async -> (done: Bool, text: String) {
+        if let running = await activeOverrideRow() {
+            return (false, "Override „\(running.name)“ läuft. Presets ändert Rheos erst, wenn keines läuft. Nichts geändert.")
+        }
+        guard let name = action.presetName, let target = action.percent, let old = action.oldPercent else {
+            return (false, "Der Karte fehlen Werte. Nichts geändert.")
+        }
+        let percent = RheosChatIntent.clampPercent(target)
+        switch await writePresetPercent(id: nil, name: name, expected: old, to: percent) {
+        case let .failed(text):
+            return (false, text)
+        case let .done(row):
+            Foundation.NotificationCenter.default.post(name: .didUpdateOverrideConfiguration, object: nil)
+            appendChange(RheosChangeRecord(
+                id: UUID().uuidString,
+                date: now,
+                kind: "preset",
+                what: "Preset „\(row.name)“",
+                old: RheosChatIntent.percentText(old),
+                new: RheosChatIntent.percentText(percent),
+                reason: String("Im Chat bestätigt: \(action.title) \(action.detail)".prefix(400)),
+                undoable: true,
+                previousValue: old,
+                newValue: percent,
+                presetID: row.id,
+                presetName: row.name
+            ))
+            return (true, "Preset „\(row.name)“ steht jetzt auf \(RheosChatIntent.percentText(percent)). Gilt beim nächsten Start. Kein Bolus.")
+        }
+    }
+
+    private func createPreset(_ action: RheosChatAction, now: Date) async -> (done: Bool, text: String) {
+        guard !Self.handyFreiRunning else { return (false, Self.handyFreiRefusal) }
+        guard let name = action.presetName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+              let target = action.percent else {
+            return (false, "Der Karte fehlen Werte. Nichts angelegt.")
+        }
+        let percent = RheosChatIntent.clampPercent(target)
+        let minutes = min(max(action.minutes ?? 60, RheosChatIntent.minimumMinutes), RheosChatIntent.maximumMinutes)
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "rheosNewPreset"
+        let written = await context.perform { () -> RheosRowWrite in
+            let presetRequest: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            presetRequest.predicate = NSPredicate.allOverridePresets
+            let presets = (try? context.fetch(presetRequest)) ?? []
+            let key = RheosPresetLearning.key(for: name)
+            if presets.contains(where: { RheosPresetLearning.key(for: $0.name ?? "") == key }) {
+                return .failed("Ein Preset „\(name)“ gibt es schon. Nichts angelegt.")
+            }
+            // The flags (ISF, CR, target, SMB) come from the newest override of that name started by hand.
+            let manualRequest: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            manualRequest.predicate = NSPredicate(format: "isPreset == %@", false as NSNumber)
+            manualRequest.sortDescriptors = [NSSortDescriptor(key: "date", ascending: false)]
+            manualRequest.fetchLimit = 200
+            let template = ((try? context.fetch(manualRequest)) ?? []).first {
+                RheosPresetLearning.key(for: $0.name ?? "") == key
+            }
+            let row = OverrideStored(context: context)
+            let id = UUID().uuidString
+            row.id = id
+            row.name = name
+            row.isPreset = true
+            row.enabled = false
+            row.date = now
+            row.duration = NSDecimalNumber(value: minutes)
+            row.indefinite = false
+            row.percentage = percent
+            row.isUploadedToNS = false
+            row.orderPosition = Int16(min(presets.count + 1, Int(Int16.max)))
+            if let template {
+                RheosCoordinator.copyOverrideFlags(from: template, to: row)
+            } else {
+                RheosCoordinator.defaultOverrideFlags(row)
+            }
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+                return .failed("Das Preset konnte nicht gespeichert werden. Nichts angelegt.")
+            }
+            return .done(RheosWrittenRow(objectID: row.objectID, id: id, name: name))
+        }
+        switch written {
+        case let .failed(text):
+            return (false, text)
+        case let .done(row):
+            Foundation.NotificationCenter.default.post(name: .didUpdateOverrideConfiguration, object: nil)
+            let summary = "\(RheosChatIntent.percentText(percent)), \(RheosChatIntent.durationText(minutes))"
+            appendChange(RheosChangeRecord(
+                id: UUID().uuidString,
+                date: now,
+                kind: "presetNew",
+                what: "Neues Preset „\(row.name)“",
+                old: "–",
+                new: summary,
+                reason: String("Im Chat bestätigt: \(action.detail)".prefix(400)),
+                undoable: true,
+                newValue: percent,
+                presetID: row.id,
+                presetName: row.name
+            ))
+            return (true, "Preset „\(row.name)“ angelegt (\(summary)). Es startet erst, wenn du es startest. Kein Bolus.")
+        }
+    }
+
+    /// Deletes a preset Rheos created. Nil when done, else the reason.
+    private func deletePreset(id: String) async -> String? {
+        guard !Self.handyFreiRunning else { return Self.handyFreiRefusal }
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "rheosDeletePreset"
+        return await context.perform { () -> String? in
+            let request: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
+            request.predicate = NSPredicate(format: "id == %@ AND isPreset == %@", id, true as NSNumber)
+            request.fetchLimit = 1
+            guard let row = (try? context.fetch(request))?.first else {
+                return "Das Preset gibt es nicht mehr. Nichts geändert."
+            }
+            guard !row.enabled else { return "Das Preset läuft gerade. Erst beenden, dann rückgängig. Nichts geändert." }
+            context.delete(row)
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+                return "Das Preset konnte nicht gelöscht werden. Nichts geändert."
+            }
+            return nil
+        }
+    }
+
+    func refreshPresetSuggestions(now: Date) async {
+        let presets = await overridePresetInfos()
+        let state = RheosStore.shared.loadDocument()
+        let proposals = RheosPresetSuggestions.proposals(
+            outcomes: state.presetOutcomes ?? [],
+            presets: presets,
+            adjustments: state.dataset.adjustments,
+            recent: state.chatActions ?? [],
+            now: now
+        )
+        addCards(proposals.map { RheosChatCards.preset($0, now: now) })
+    }
+
+    // MARK: Tuner
+
+    static func tunerValues(_ preferences: Preferences) -> [RheosTunerParameter: Double] {
+        func number(_ value: Decimal) -> Double { NSDecimalNumber(decimal: value).doubleValue }
+        return [
+            .maxSMBMinutes: number(preferences.maxSMBBasalMinutes),
+            .maxUAMMinutes: number(preferences.maxUAMSMBBasalMinutes),
+            .smbDeliveryRatio: number(preferences.smbDeliveryRatio),
+            .threshold: number(preferences.threshold_setting),
+            .adjustmentFactor: number(preferences.adjustmentFactor),
+            .adjustmentFactorSigmoid: number(preferences.adjustmentFactorSigmoid),
+            .sigmoid: preferences.sigmoid ? 1 : 0
+        ]
+    }
+
+    /// A Decimal with exactly `places` decimals, so 0.55 is stored as 0.55.
+    static func decimal(_ value: Double, places: Int) -> Decimal {
+        Decimal(string: String(format: "%.\(places)f", value), locale: Locale(identifier: "en_US_POSIX")) ?? Decimal(value)
+    }
+
+    /// Why no Trio setting may be written now, or nil.
+    private func tunerWriteBlocked() async -> String? {
+        if Self.handyFreiRunning { return Self.handyFreiRefusal }
+        if let running = await activeOverrideRow() {
+            return "Override „\(running.name)“ läuft. Rheos ändert Trio-Einstellungen erst danach. Nichts geändert."
+        }
+        return nil
+    }
+
+    /// Writes one setting through `SettingsManager`, which saves Trio's preferences file.
+    private func writeTunerValue(_ parameter: RheosTunerParameter, _ value: Double) -> Bool {
+        guard !Self.handyFreiRunning, let manager = resolver.resolve(SettingsManager.self) else { return false }
+        var preferences = manager.preferences
+        let number = Self.decimal(value, places: parameter.decimals)
+        switch parameter {
+        case .maxSMBMinutes: preferences.maxSMBBasalMinutes = number
+        case .maxUAMMinutes: preferences.maxUAMSMBBasalMinutes = number
+        case .smbDeliveryRatio: preferences.smbDeliveryRatio = number
+        case .threshold: preferences.threshold_setting = number
+        case .adjustmentFactor: preferences.adjustmentFactor = number
+        case .adjustmentFactorSigmoid: preferences.adjustmentFactorSigmoid = number
+        case .sigmoid: preferences.sigmoid = value >= 0.5
+        }
+        manager.preferences = preferences
+        debug(.default, "Rheos tuner wrote \(parameter.rawValue) = \(value)")
+        return true
+    }
+
+    private func recordTunerChange(
+        parameter: RheosTunerParameter,
+        old: Double,
+        new: Double,
+        what: String,
+        reason: String,
+        now: Date
+    ) {
+        appendChange(RheosChangeRecord(
+            id: UUID().uuidString,
+            date: now,
+            kind: "tuner",
+            what: what,
+            old: parameter.format(old),
+            new: parameter.format(new),
+            reason: String(reason.prefix(400)),
+            undoable: true,
+            parameter: parameter.rawValue,
+            previousValue: old,
+            newValue: new
+        ))
+    }
+
+    private func saveTuner(_ tuner: RheosTunerState) {
+        var state = RheosStore.shared.loadDocument()
+        state.tuner = tuner
+        RheosStore.shared.saveDocument(state)
+    }
+
+    /// One tuner pass per refresh: judge the change under evaluation, or make the day's one step.
+    func runTuner(dataset: RheosDataset, now: Date) async {
+        guard Self.tunerEnabled, RheosModeStore.current == .scharf else { return }
+        let calendar = Calendar.current
+        var state = RheosStore.shared.loadDocument().tuner ?? RheosTunerState()
+        if let blocked = await tunerWriteBlocked() {
+            state.lastLine = "Pausiert. " + blocked
+            saveTuner(state)
+            return
+        }
+        guard let manager = resolver.resolve(SettingsManager.self) else { return }
+        let preferences = manager.preferences
+        let values = Self.tunerValues(preferences)
+        let decision = RheosTuner.decide(
+            state: state,
+            dataset: dataset,
+            values: values,
+            dynamicISF: preferences.useNewFormula,
+            sigmoid: preferences.sigmoid,
+            now: now,
+            calendar: calendar
+        )
+        switch decision {
+        case let .idle(line):
+            state.lastLine = line
+        case let .keep(_, line):
+            state = RheosTuner.resolving(state, outcome: "kept", note: line, now: now, countsAsChange: false, calendar: calendar)
+            state.lastLine = line
+        case let .revert(change, line, automatic):
+            if let parameter = RheosTunerParameter(rawValue: change.parameter),
+               let current = values[parameter], abs(current - change.new) < 1e-6 {
+                if writeTunerValue(parameter, change.old) {
+                    recordTunerChange(
+                        parameter: parameter,
+                        old: change.new,
+                        new: change.old,
+                        what: "Tuner zurück: \(parameter.title)",
+                        reason: line,
+                        now: now
+                    )
+                    state = RheosTuner.resolving(
+                        state,
+                        outcome: automatic ? "autoReverted" : "reverted",
+                        note: line,
+                        now: now,
+                        countsAsChange: true,
+                        calendar: calendar
+                    )
+                    state.lastLine = "\(parameter.title) zurück auf \(parameter.format(change.old)). \(line)"
+                    if automatic {
+                        RheosCareNotifier.postPlain(id: "rheos.tuner.revert", body: state.lastLine ?? line)
+                    }
+                }
+            } else {
+                // Changed by hand in Trio meanwhile: Rheos leaves the person's value alone.
+                let note = "In Trio von Hand geändert; Rheos lässt den Wert und bewertet nicht weiter."
+                state = RheosTuner.resolving(state, outcome: "overridden", note: note, now: now, countsAsChange: false, calendar: calendar)
+                state.lastLine = note
+            }
+        case let .change(parameter, old, new, reason):
+            if writeTunerValue(parameter, new) {
+                let change = RheosTuner.change(parameter, old: old, new: new, reason: reason, dataset: dataset, now: now)
+                state = RheosTuner.applying(change, to: state, evaluate: true, calendar: calendar)
+                recordTunerChange(
+                    parameter: parameter,
+                    old: old,
+                    new: new,
+                    what: "Tuner: \(parameter.title)",
+                    reason: reason,
+                    now: now
+                )
+                state.lastLine = "\(parameter.title) \(parameter.format(old)) → \(parameter.format(new)). \(reason) Bewertung nach einem Tag."
+            }
+        case let .beyondCap(parameter, old, new, reason):
+            let hasCard = openChatActions(now: now).contains {
+                $0.kind == RheosChatActionKind.tunerLimit.rawValue && $0.parameter == parameter.rawValue
+            }
+            if !hasCard {
+                let baseline = state.baselines?[parameter.rawValue] ?? old
+                addCards([RheosChatCards.tunerLimit(parameter, old: old, new: new, baseline: baseline, reason: reason, now: now)])
+            }
+            state.lastLine = "\(parameter.title) \(parameter.format(old)) → \(parameter.format(new)) wäre über ±30 %. Vorschlag im Chat."
+        }
+        saveTuner(state)
+    }
+
+    /// A tuner step beyond ±30 % or a formula switch the person confirmed in the chat. Same rules
+    /// as the tuner: one change a day, not while Handy-frei or an override runs.
+    private func applyTunerCard(_ action: RheosChatAction, now: Date) async -> (done: Bool, text: String) {
+        if let blocked = await tunerWriteBlocked() { return (false, blocked) }
+        // The tuner runs inside the refresh; one writer for the tuner state at a time.
+        guard !refreshIsRunning() else {
+            return (false, "Rheos rechnet gerade. Bitte in einer Minute noch einmal. Nichts geändert.")
+        }
+        guard let parameter = RheosTunerParameter(rawValue: action.parameter ?? ""),
+              let old = action.oldValue, let new = action.newValue,
+              let manager = resolver.resolve(SettingsManager.self) else {
+            return (false, "Der Karte fehlen Werte. Nichts geändert.")
+        }
+        let preferences = manager.preferences
+        if parameter == .sigmoid, !preferences.useNewFormula {
+            return (false, "Dynamic ISF ist aus. Die Formel bleibt, bis Dynamic ISF an ist. Nichts geändert.")
+        }
+        let calendar = Calendar.current
+        var state = RheosStore.shared.loadDocument().tuner ?? RheosTunerState()
+        let evaluate = Self.tunerEnabled && RheosModeStore.current == .scharf
+        guard state.lastChangeDay != RheosTuner.dayKey(now, calendar: calendar) else {
+            return (false, "Heute gab es schon eine Einstellungsänderung. Höchstens eine pro Tag; morgen wieder. Nichts geändert.")
+        }
+        if evaluate, state.pending != nil {
+            return (false, "Eine Tuner-Änderung wird noch bewertet. Danach wieder. Nichts geändert.")
+        }
+        guard let current = Self.tunerValues(preferences)[parameter], abs(current - old) < 1e-6 else {
+            return (false, "\(parameter.title) hat sich inzwischen geändert. Nichts geändert.")
+        }
+        let value = parameter.clamped(new)
+        guard writeTunerValue(parameter, value) else {
+            return (false, "Die Trio-Einstellungen sind nicht erreichbar. Nichts geändert.")
+        }
+        let reason = parameter == .sigmoid
+            ? "Im Chat bestätigt."
+            : "Im Chat bestätigt, über ±30 %. " + (action.reason ?? "")
+        let change = RheosTuner.change(parameter, old: old, new: value, reason: reason, dataset: RheosStore.shared.loadDataset(), now: now)
+        state = RheosTuner.applying(change, to: state, evaluate: evaluate, calendar: calendar)
+        recordTunerChange(parameter: parameter, old: old, new: value, what: parameter.title, reason: reason, now: now)
+        saveTuner(state)
+        return (true, "\(parameter.title): \(parameter.format(old)) → \(parameter.format(value)). Gilt ab dem nächsten Loop und steht im Protokoll. Kein Bolus.")
+    }
+
+    // MARK: Undo
+
+    /// Undo for override, preset, new-preset and tuner rows. Never while Handy-frei runs.
+    private func undoCardChange(_ record: RheosChangeRecord, now: Date) async -> String {
+        guard !Self.handyFreiRunning else { return Self.handyFreiRefusal }
+        switch record.kind {
+        case "override":
+            guard let id = record.presetID, let running = await activeOverrideRow(), running.id == id else {
+                return "Dieses Override läuft nicht mehr. Nichts geändert."
+            }
+            guard let manager = resolver.resolve(AdjustmentManager.self) else {
+                return "Die Trio-Anpassungen sind nicht erreichbar. Nichts geändert."
+            }
+            do {
+                try await manager.cancelOverride(source: .app)
+            } catch {
+                return "Das Override konnte nicht beendet werden. \(error.localizedDescription)"
+            }
+            saveUndone(record, now: now)
+            return "Override „\(running.name)“ beendet. Kein Bolus."
+        case "preset":
+            if let running = await activeOverrideRow() {
+                return "Override „\(running.name)“ läuft. Erst danach. Nichts geändert."
+            }
+            guard let id = record.presetID, let old = record.previousValue, let new = record.newValue else {
+                return "Alter Wert fehlt. Nichts geändert."
+            }
+            switch await writePresetPercent(id: id, name: record.presetName ?? "", expected: new, to: old) {
+            case let .failed(text):
+                return text
+            case let .done(row):
+                Foundation.NotificationCenter.default.post(name: .didUpdateOverrideConfiguration, object: nil)
+                saveUndone(record, now: now)
+                return "Preset „\(row.name)“ wieder \(RheosChatIntent.percentText(old)). Kein Bolus."
+            }
+        case "presetNew":
+            guard let id = record.presetID else { return "Das Preset ist nicht bekannt. Nichts geändert." }
+            if let problem = await deletePreset(id: id) { return problem }
+            Foundation.NotificationCenter.default.post(name: .didUpdateOverrideConfiguration, object: nil)
+            saveUndone(record, now: now)
+            return "Preset „\(record.presetName ?? "")“ wieder entfernt. Kein Bolus."
+        case "tuner":
+            if let blocked = await tunerWriteBlocked() { return blocked }
+            guard let parameter = RheosTunerParameter(rawValue: record.parameter ?? ""),
+                  let previous = record.previousValue, let new = record.newValue,
+                  let manager = resolver.resolve(SettingsManager.self) else {
+                return "Alter Wert fehlt. Nichts geändert."
+            }
+            guard let current = Self.tunerValues(manager.preferences)[parameter], abs(current - new) < 1e-6 else {
+                return "\(parameter.title) wurde inzwischen in Trio geändert. Nichts geändert."
+            }
+            guard writeTunerValue(parameter, previous) else {
+                return "Die Trio-Einstellungen sind nicht erreichbar. Nichts geändert."
+            }
+            let calendar = Calendar.current
+            var tuner = RheosStore.shared.loadDocument().tuner ?? RheosTunerState()
+            if tuner.pending?.parameter == parameter.rawValue {
+                tuner = RheosTuner.resolving(
+                    tuner,
+                    outcome: "undone",
+                    note: "Von dir im Protokoll zurückgenommen.",
+                    now: now,
+                    countsAsChange: true,
+                    calendar: calendar
+                )
+            } else {
+                tuner.lastChangeDay = RheosTuner.dayKey(now, calendar: calendar)
+            }
+            saveTuner(tuner)
+            saveUndone(record, now: now)
+            return "\(parameter.title) wieder \(parameter.format(previous)). Gilt ab dem nächsten Loop. Kein Bolus."
+        default:
+            return "Diese Änderung lässt sich nicht rückgängig machen."
+        }
     }
 }
