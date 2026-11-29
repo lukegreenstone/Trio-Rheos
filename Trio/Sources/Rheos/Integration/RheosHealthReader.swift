@@ -678,7 +678,8 @@ private final class HealthReadProbe: @unchecked Sendable {
     func note(_ error: Error?) {
         guard let error else { return }
         let nsError = error as NSError
-        guard nsError.domain == HKErrorDomain, nsError.code == HKError.Code.errorDatabaseInaccessible.rawValue else { return }
+        // 6 = HKErrorCode.errorDatabaseInaccessible; Trio's own `enum HKError` shadows HealthKit's HKError.Code here.
+        guard nsError.domain == HKErrorDomain, nsError.code == 6 else { return }
         lock.lock()
         locked = true
         lock.unlock()
