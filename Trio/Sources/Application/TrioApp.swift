@@ -195,8 +195,14 @@ extension Notification.Name {
                 await performJsonToCoreDataMigrationIfNeeded()
 
                 await Task { @MainActor in
-                    // Only load services after successful Core Data initialization
+                    // A retry after a locked-phone failure must not load the services twice
+                    guard !self.initState.complete else { return }
+
+                    // Only load services after successful Core Data initialization.
+                    // This recreates the pump and CGM managers (and their Bluetooth centrals)
+                    // from saved state, so a background relaunch resumes looping without UI.
                     loadServices()
+                    appDelegate.endLaunchBackgroundTask()
 
                     // Clear the persistentHistory and the NSManagedObjects that are older than 90 days every time the app starts
                     cleanupOldData()
@@ -222,11 +228,37 @@ extension Notification.Name {
                     "\(DebuggingIdentifiers.failed) Failed to initialize Core Data Stack: \(error)"
                 )
 
+                // Relaunched while the phone is locked before its first unlock (e.g. a reboot at
+                // night): the store file cannot be opened yet. Do not stop on the error screen —
+                // nobody can tap Retry. Wait for the unlock and try again on our own.
+                let protectedDataAvailable = await MainActor.run { UIApplication.shared.isProtectedDataAvailable }
+                if !protectedDataAvailable {
+                    debug(.coreData, "Protected data unavailable; retrying Core Data startup once the device is unlocked")
+                    await Self.waitForProtectedData(upToSeconds: 60)
+                    deferredInitialization()
+                    return
+                }
+
                 await MainActor.run {
+                    appDelegate.endLaunchBackgroundTask()
                     self.initState.error = true
                     Foundation.NotificationCenter.default.post(name: .initializationError, object: nil)
                 }
             }
+        }
+    }
+
+    /// Returns as soon as protected data is available, or after `seconds` at the latest so a
+    /// failed startup is retried periodically even if the unlock notification is missed.
+    /// Polling is free while suspended: the task only runs when iOS gives Trio time.
+    private static func waitForProtectedData(upToSeconds seconds: Int) async {
+        let step = 5
+        var waited = 0
+        while waited < seconds {
+            let available = await MainActor.run { UIApplication.shared.isProtectedDataAvailable }
+            if available { return }
+            try? await Task.sleep(for: .seconds(step))
+            waited += step
         }
     }
 
@@ -416,7 +448,7 @@ extension Notification.Name {
                     rootVC.excludeKeyboardFromSafeAreaTree()
                     AppVersionChecker.shared.checkAndNotifyVersionStatus(in: rootVC)
                 }
-                presentDevelopmentBranchWarningIfNeeded()
+                presentDevelopmentBranchWarningIfNeeded(sceneIsActive: true)
                 if initState.complete {
                     performCleanupIfNecessary()
                 }
@@ -428,8 +460,13 @@ extension Notification.Name {
     ///
     /// Held back until Core Data has loaded and onboarding is behind us, so the warning never lands
     /// on the launch splash or interrupts first-time setup.
-    @MainActor private func presentDevelopmentBranchWarningIfNeeded() {
+    @MainActor private func presentDevelopmentBranchWarningIfNeeded(sceneIsActive: Bool = false) {
         guard initState.complete, !onboardingManager.shouldShowOnboarding else {
+            return
+        }
+        // A background relaunch (phone locked at night) must not queue an alert; the scene
+        // phase handler raises it once the user actually opens Trio. It never gates the loop.
+        guard sceneIsActive || UIApplication.shared.applicationState == .active else {
             return
         }
 

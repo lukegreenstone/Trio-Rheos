@@ -9,9 +9,13 @@ class AppDelegate: NSObject, UIApplicationDelegate, ObservableObject, UNUserNoti
     /// this delegate never resolves it, and pre-init foreground transitions no-op.
     var telemetry: TelemetryClient?
 
+    /// Keeps a background relaunch alive until Core Data is up and the pump and CGM
+    /// managers have been recreated from their saved state (`TrioApp.loadServices()`).
+    private var launchBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+
     func application(
-        _: UIApplication,
-        didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         // Default to `true` if the key doesn't exist — Trio is opt-out, not opt-in.
         // Read before touching Firebase: an explicit opt-out means we never
@@ -19,7 +23,37 @@ class AppDelegate: NSObject, UIApplicationDelegate, ObservableObject, UNUserNoti
         let crashReportingEnabled: Bool = PropertyPersistentFlags.shared.crashlyticsSharingEnabled ?? true
         CrashReportingGate.configureAtLaunch(enabled: crashReportingEnabled)
 
+        // iOS relaunches Trio in the background after a crash or termination when a pump or
+        // CGM central has a pending Bluetooth event. Those centrals (MedtrumKit, LibreLoop,
+        // BluetoothTransmitter) are recreated with their restore identifiers as soon as
+        // `TrioApp.loadServices()` restores the managers from their saved state; iOS holds the
+        // restore event until then. Nothing on this path waits for UI, pairs or resets a device.
+        let centrals = launchOptions?[.bluetoothCentrals] as? [String]
+        let inBackground = application.applicationState != .active
+        if let centrals {
+            debug(.deviceManager, "Relaunch: bluetoothCentrals=\(centrals.joined(separator: ","))")
+        }
+        if centrals != nil || inBackground {
+            debug(
+                .default,
+                "Relaunch: background=\(inBackground), protectedDataAvailable=\(application.isProtectedDataAvailable)"
+            )
+            beginLaunchBackgroundTask(application)
+        }
+
         return true
+    }
+
+    private func beginLaunchBackgroundTask(_ application: UIApplication) {
+        guard launchBackgroundTask == .invalid else { return }
+        launchBackgroundTask = application.beginBackgroundTask(withName: "Trio background relaunch") { [weak self] in
+            self?.endLaunchBackgroundTask()
+        }
+    }
+
+    /// Called once the services are loaded (or startup gave up), and on expiry.
+    func endLaunchBackgroundTask() {
+        endBackgroundTaskSafely(&launchBackgroundTask, taskName: "Trio background relaunch")
     }
 
     /// Foreground-transition entry point for telemetry cadence. Re-evaluates
