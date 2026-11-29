@@ -266,7 +266,8 @@ struct RheosSuggestionsView: View {
                                 Task {
                                     let confirmed = await coordinator?.confirmKind(
                                         kind: suggestion.kind,
-                                        note: suggestion.text
+                                        note: suggestion.text,
+                                        startPreset: true
                                     )
                                     status = confirmed ?? ""
                                 }

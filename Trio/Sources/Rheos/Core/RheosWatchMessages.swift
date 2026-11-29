@@ -76,7 +76,10 @@ enum RheosWatchCatalog {
 
 enum RheosWatchAction: Equatable {
     case silence(minutes: Int, style: AlarmSilenceStyle?)
+    /// Stores a note. A preset kind („sport“, „krank“ …) is only noted, never started.
     case confirm(kind: String, note: String, suggestionID: String?)
+    /// The watch asked, after its own confirmation dialog, to start the saved preset for this kind.
+    case startPreset(kind: String, note: String, suggestionID: String?)
     case reject(kind: String, note: String, suggestionID: String?)
     case chat(String)
 }
@@ -99,6 +102,11 @@ enum RheosWatchMessages {
         "uam-meal", "uam-late", "uam-other", "uam-speech", "absorption", "night"
     ]
 
+    /// Kinds that stand for a saved Trio preset. Only `startPresetDecision` may start one.
+    static let presetKinds: Set<String> = ["sport", "showtime", "krank"]
+    /// `rheosDecision` value the watch sends only from its explicit „Preset starten“ confirmation.
+    static let startPresetDecision = "start-preset"
+
     static func action(_ fields: RheosWatchFields) -> RheosWatchAction? {
         if fields.containsBolusOrCarbs { return nil }
         if let minutes = fields.snoozeMinutes {
@@ -110,6 +118,9 @@ enum RheosWatchMessages {
             let identifier = fields.suggestionID.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
             if decision == "confirm" {
                 return .confirm(kind: kind, note: note, suggestionID: identifier)
+            }
+            if decision == startPresetDecision, presetKinds.contains(kind) {
+                return .startPreset(kind: kind, note: note, suggestionID: identifier)
             }
             if decision == "reject" {
                 return .reject(kind: kind, note: note, suggestionID: identifier)

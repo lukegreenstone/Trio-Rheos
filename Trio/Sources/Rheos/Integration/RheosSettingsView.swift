@@ -85,11 +85,14 @@ struct RheosSettingsView: View {
             } header: {
                 Text("Band")
             } footer: {
-                Text("Voreinstellung 0,70–1,20, geschnitten mit den aktuellen Autosens-Grenzen (\(format(liveAutosensMin))–\(format(liveAutosensMax))). Es gibt keine zusätzliche Grenze aus Rheos mal Autosens. Der erste Scharf-Tag bleibt bei 10–20 %. Danach darf der Schritt größer sein, das Band bleibt. Der Sonntagsbericht ist aus, bis du ihn einschaltest.")
+                Text("Voreinstellung 0,70–1,20, geschnitten mit den aktuellen Autosens-Grenzen (\(format(liveAutosensMin))–\(format(liveAutosensMax))). Von sich aus bleibt Rheos immer innerhalb ±30 % (0,70–1,30); mehr nur nach einem Vorschlag im Chat, den du bestätigst. Was Autosens oder Dynamic ISF schon ausgleichen, zieht Rheos von seinem Faktor ab. Der erste Scharf-Tag bleibt bei 10–20 %. Danach darf der Schritt größer sein, das Band bleibt. Der Sonntagsbericht ist aus, bis du ihn einschaltest.")
             }
 
             Section {
                 Text(decisionText.isEmpty ? "Noch keine Auswertung." : decisionText)
+                NavigationLink("Protokoll der Änderungen") {
+                    RheosChangeLogView(resolver: resolver)
+                }
                 NavigationLink("Vorschläge ansehen") {
                     RheosSuggestionsView(resolver: resolver)
                 }
@@ -422,6 +425,115 @@ struct RheosSettingsView: View {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "de_DE")
         formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
+/// Every change Rheos applied, newest first: date, what, old → new and why, with „Rückgängig“ for
+/// the newest change of each kind. Undo is refused while Handy-frei runs on the watch.
+struct RheosChangeLogView: View {
+    let resolver: Resolver
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppState.self) private var appState
+
+    @State private var records: [RheosChangeRecord] = []
+    @State private var outcomes: [RheosPresetOutcome] = []
+    @State private var resistanceLine = ""
+    @State private var status = ""
+    @State private var busy = false
+
+    var body: some View {
+        Form {
+            if !status.isEmpty {
+                Section {
+                    Text(status).font(.footnote)
+                }
+            }
+            Section {
+                if records.isEmpty {
+                    Text("Noch keine angewendete Änderung.").font(.footnote)
+                }
+                ForEach(records) { record in
+                    row(record)
+                }
+            } header: {
+                Text("Protokoll")
+            } footer: {
+                Text("Rückgängig stellt den Wert vor der Änderung wieder her, ab dem nächsten Loop. Es geht nur für die letzte Änderung einer Art und nicht, solange Handy-frei auf der Uhr läuft. Kein Bolus.")
+            }
+            if !outcomes.isEmpty || !resistanceLine.isEmpty {
+                Section {
+                    if !resistanceLine.isEmpty {
+                        Text(resistanceLine).font(.footnote)
+                    }
+                    ForEach(outcomes) { outcome in
+                        Text(RheosPresetLearning.line(outcome)).font(.footnote)
+                    }
+                } header: {
+                    Text("Presets, getrennt gelernt")
+                } footer: {
+                    Text("Während eines Overrides und 4 Stunden danach lernt das Basismodell nicht. Jedes Preset hat seine eigenen Zahlen.")
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(appState.trioBackgroundColor(for: colorScheme))
+        .navigationTitle("Protokoll")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear(perform: reload)
+    }
+
+    private var coordinator: RheosCoordinator? {
+        resolver.resolve(RheosCoordinator.self)
+    }
+
+    private func reload() {
+        let state = RheosStore.shared.loadDocument()
+        records = Array((state.changeLog ?? []).reversed())
+        outcomes = state.presetOutcomes ?? []
+        resistanceLine = state.resistance?.line ?? ""
+    }
+
+    private func row(_ record: RheosChangeRecord) -> some View {
+        let all = RheosStore.shared.loadDocument().changeLog ?? []
+        let undoable = RheosChangeLog.canUndo(record, in: all)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(Self.stamp(record.date)).font(.caption).foregroundStyle(.secondary)
+            Text(record.what).font(.subheadline)
+            Text("\(record.old) → \(record.new)").font(.footnote)
+            if !record.reason.isEmpty {
+                Text(record.reason).font(.caption2).foregroundStyle(.secondary).lineLimit(4)
+            }
+            if let undone = record.undoneAt {
+                Text("Rückgängig gemacht \(Self.stamp(undone))").font(.caption2).foregroundStyle(.secondary)
+            } else if undoable {
+                Button("Rückgängig") {
+                    undo(record)
+                }
+                .disabled(busy)
+            }
+        }
+    }
+
+    private func undo(_ record: RheosChangeRecord) {
+        guard !RheosCoordinator.handyFreiRunning else {
+            status = RheosCoordinator.handyFreiRefusal
+            return
+        }
+        busy = true
+        Task {
+            let text = await coordinator?.undoChange(id: record.id)
+            status = text ?? "Rheos ist nicht erreichbar. Nichts geändert."
+            busy = false
+            reload()
+        }
+    }
+
+    private static func stamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        formatter.dateFormat = "dd.MM.yyyy HH:mm"
         return formatter.string(from: date)
     }
 }

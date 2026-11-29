@@ -132,7 +132,9 @@ enum RheosSnapshotReader {
                     start: start,
                     end: nil,
                     percent: row.percentage,
-                    targetMgdl: row.target?.doubleValue
+                    targetMgdl: row.target?.doubleValue,
+                    minutes: row.duration?.doubleValue,
+                    indefinite: row.indefinite
                 )
             }
         }

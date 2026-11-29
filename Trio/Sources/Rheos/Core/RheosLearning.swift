@@ -22,10 +22,12 @@ enum RheosLearner {
         lateDigestion: [RheosLateDigestion] = [],
         scheduledBasal: [Double] = [],
         coreFit: RheosCoreFit? = nil,
+        resistance: RheosResistance? = nil,
         now: Date,
         calendar: Calendar = .current
     ) -> RheosProfileDecision {
         let limits = bounds.sanitized()
+        let currentHour = calendar.component(.hour, from: now)
         let band = limits.effectiveRange(autosensMin: autosensMin, autosensMax: autosensMax)
         guard targets.isComplete else {
             let walk = RheosWalkForwardResult(
@@ -48,7 +50,11 @@ enum RheosLearner {
                 now: now
             )
         }
-        let learningSet = RheosDataQuality.excludingUnusable(dataset, sites: sites, calendar: calendar, now: now)
+        // Base learning leaves override periods and four hours after each out (`RheosOverrideLearning`).
+        let learningSet = RheosOverrideLearning.baseLearningSet(
+            RheosDataQuality.excludingUnusable(dataset, sites: sites, calendar: calendar, now: now),
+            now: now
+        )
         let prior = RheosBodyPrior.strength(for: learningSet.body)
         let fitted = estimate(
             dataset: learningSet,
@@ -114,6 +120,7 @@ enum RheosLearner {
             let wakePreview = RheosWake.window(
                 factors: learned,
                 minutesSinceWake: RheosWake.minutesSinceWake(now: now, wake: wake?.lastWake),
+                currentHour: currentHour,
                 kind: RheosWakeKind(rawValue: wake?.kind ?? "") ?? .unclear,
                 enabled: wake?.enabled ?? false,
                 confirmed: wake?.confirmed ?? false,
@@ -155,8 +162,14 @@ enum RheosLearner {
         // The stored vector is the slow glucose model only. Context is applied
         // on top for this loop and is not written back into that vector, so a
         // workout cannot be multiplied twice.
+        // The base model holds still while an override runs (the preset carries that need) and
+        // while several signals point to an illness. It does not step toward the new fit then.
+        let activeOverride = RheosOverrideLearning.activeOverride(dataset.adjustments, now: now)
+        let illnessLikely = resistance?.likely == true
         let slow: RheosHourlyFactors
-        if let previous, calendar.isDate(previous.appliedAt, inSameDayAs: now) {
+        if activeOverride != nil || illnessLikely {
+            slow = (previous?.factors ?? .identity).clamped(to: band)
+        } else if let previous, calendar.isDate(previous.appliedAt, inSameDayAs: now) {
             slow = previous.factors.clamped(to: band)
         } else {
             slow = learned.stepped(
@@ -165,11 +178,15 @@ enum RheosLearner {
                 band: band
             )
         }
-        let combined = RheosContextInference.combine(slow: slow, insulinNeed: need, band: band)
+        // A running preset already is today's context; a context nudge on top would count it twice.
+        let combined = activeOverride == nil
+            ? RheosContextInference.combine(slow: slow, insulinNeed: need, band: band)
+            : slow
         var delivered = RheosDynamicISF.neutralize(combined, dynamicISFOn: dynamicISFOn)
         let wakeResult = RheosWake.window(
             factors: delivered,
             minutesSinceWake: RheosWake.minutesSinceWake(now: now, wake: wake?.lastWake),
+            currentHour: currentHour,
             kind: RheosWakeKind(rawValue: wake?.kind ?? "") ?? .unclear,
             enabled: wake?.enabled ?? false,
             confirmed: wake?.confirmed ?? false,
@@ -196,15 +213,24 @@ enum RheosLearner {
             ? ""
             : " Kontext aus Daten: \(contexts.map(\.title).joined(separator: ", "))."
         let dynamicNote = dynamicISFOn ? " Dynamic ISF ist an, der Rheos-ISF-Faktor bleibt 1." : ""
-        let doubleNote = RheosDynamicISF.doubleCountWarning(
-            meanBasalFactor: delivered.basal.reduce(0, +) / Double(max(delivered.basal.count, 1)),
-            autosensRatio: dataset.loopReading?.autosensRatio
-        ).map { " \($0)" } ?? ""
+        // The profile hook takes out what autosens / Dynamic ISF already cover (`RheosDoubleCount`).
+        let covered = RheosDoubleCount.coveredShare(delivered, autosensRatio: dataset.loopReading?.autosensRatio, band: band)
+        let doubleNote = covered >= 0.05
+            ? String(format: " Autosens deckt %.0f %% dieser Änderung schon ab; Rheos zieht das ab, damit nichts doppelt zählt.", covered * 100)
+            : ""
+        let freezeNote: String
+        if let activeOverride {
+            freezeNote = " Override „\(activeOverride.name)“ läuft: Basismodell eingefroren, das Preset lernt getrennt."
+        } else if illnessLikely {
+            freezeNote = " Mögliche Krankheit: Basismodell eingefroren."
+        } else {
+            freezeNote = ""
+        }
         return decision(
             mode: mode,
             code: .applied,
             applied: true,
-            reason: "Scharf. Stundenfaktoren für ISF, KH-Faktor und Basal, Band \(format(band.lowerBound))–\(format(band.upperBound)), höchstens \(format(limits.maxDailyChange)) pro Tag für das Stundenmodell. SMB und UAM bleiben an.\(contextNote)\(bodyNote(dataset))\(dynamicNote)\(wakeResult.line)\(caution.line)\(doubleNote)\(lowNote)",
+            reason: "Scharf. Stundenfaktoren für ISF, KH-Faktor und Basal, Band \(format(band.lowerBound))–\(format(band.upperBound)), höchstens \(format(limits.maxDailyChange)) pro Tag für das Stundenmodell. SMB und UAM bleiben an.\(freezeNote)\(contextNote)\(bodyNote(dataset))\(dynamicNote)\(wakeResult.line)\(caution.line)\(doubleNote)\(lowNote)",
             factors: delivered,
             slowFactors: slow,
             learned: learned,
@@ -424,5 +450,359 @@ enum RheosChatStub {
         }
         lines.append("Fragen zur Dosis gehören zu deinem Team. Rheos gibt selbst keinen Bolus.")
         return lines.joined(separator: "\n\n")
+    }
+}
+
+/// Overrides and the base model. While a preset runs, and for four hours after it, glucose and
+/// meals are not the person's ordinary days, so the base model does not learn from them, and it
+/// holds still while an override is active. Each preset is learned on its own
+/// (`RheosPresetLearning`).
+enum RheosOverrideLearning {
+    static let washout: TimeInterval = 4 * 3600
+
+    /// Each override from its start to four hours after its end.
+    static func windows(_ adjustments: [RheosAdjustmentInterval], now: Date) -> [(start: Date, end: Date)] {
+        adjustments.filter(\.isOverride).map { interval -> (start: Date, end: Date) in
+            (start: interval.start, end: interval.effectiveEnd(now: now).addingTimeInterval(washout))
+        }
+    }
+
+    static func activeOverride(_ adjustments: [RheosAdjustmentInterval], now: Date) -> RheosAdjustmentInterval? {
+        adjustments.filter { $0.isOverride && $0.isActive(at: now) }.max { $0.start < $1.start }
+    }
+
+    static func isExcluded(_ date: Date, _ windows: [(start: Date, end: Date)]) -> Bool {
+        windows.contains { date >= $0.start && date < $0.end }
+    }
+
+    /// The dataset the base model learns from: override periods plus washout left out.
+    static func baseLearningSet(_ dataset: RheosDataset, now: Date) -> RheosDataset {
+        let blocked = windows(dataset.adjustments, now: now)
+        guard !blocked.isEmpty else { return dataset }
+        var copy = dataset
+        copy.glucose = dataset.glucose.filter { !isExcluded($0.date, blocked) }
+        copy.meals = dataset.meals.filter { !isExcluded($0.date, blocked) }
+        return copy
+    }
+}
+
+/// Automatic insulin (scheduled basal where no temp basal ran, temp basals, SMBs) in a time window.
+enum RheosInsulinWindow {
+    struct Span {
+        var start: Date
+        var end: Date
+        var rate: Double
+    }
+
+    /// Temp basals as spans; a newer temp ends the one before it, as on the pump.
+    static func tempSpans(_ insulin: [RheosInsulinEvent]) -> [Span] {
+        let temps = insulin
+            .filter { $0.kind == "tempBasal" && $0.rate != nil && ($0.minutes ?? 0) > 0 }
+            .sorted { $0.date < $1.date }
+        var spans: [Span] = []
+        for (index, temp) in temps.enumerated() {
+            var end = temp.date.addingTimeInterval((temp.minutes ?? 0) * 60)
+            if index + 1 < temps.count { end = min(end, temps[index + 1].date) }
+            if end > temp.date { spans.append(Span(start: temp.date, end: end, rate: max(0, temp.rate ?? 0))) }
+        }
+        return spans
+    }
+
+    /// Calls `body` for each clock-hour slice of the window with the slice's clock hour, length in
+    /// hours and automatic insulin (SMBs are added by the caller).
+    static func slices(
+        start: Date,
+        end: Date,
+        spans: [Span],
+        scheduledBasal: [Double],
+        calendar: Calendar,
+        _ body: (_ hour: Int, _ hours: Double, _ units: Double) -> Void
+    ) {
+        var cursor = start
+        while cursor < end {
+            let hourStart = calendar.dateInterval(of: .hour, for: cursor)?.start ?? cursor
+            let sliceEnd = min(end, hourStart.addingTimeInterval(3600))
+            guard sliceEnd > cursor else { break }
+            var covered: TimeInterval = 0
+            var units = 0.0
+            for span in spans where span.start < sliceEnd && span.end > cursor {
+                let overlap = min(span.end, sliceEnd).timeIntervalSince(max(span.start, cursor))
+                if overlap > 0 {
+                    covered += overlap
+                    units += span.rate * overlap / 3600
+                }
+            }
+            let hour = calendar.component(.hour, from: cursor)
+            if scheduledBasal.count == 24 {
+                units += scheduledBasal[hour] * max(0, sliceEnd.timeIntervalSince(cursor) - covered) / 3600
+            }
+            body(hour, sliceEnd.timeIntervalSince(cursor) / 3600, units)
+            cursor = sliceEnd
+        }
+    }
+
+    static func smbUnits(_ insulin: [RheosInsulinEvent], start: Date, end: Date) -> Double {
+        insulin.filter { $0.kind == "smb" && $0.date >= start && $0.date < end }.map(\.units).reduce(0, +)
+    }
+
+    /// Usual automatic insulin per clock hour (U/h, median) over ordinary hours: inside
+    /// `from ..< to`, outside `excluded`, and with a running sensor (at least six readings).
+    static func usualByHour(
+        dataset: RheosDataset,
+        spans: [Span],
+        scheduledBasal: [Double],
+        excluded: [(start: Date, end: Date)],
+        from: Date,
+        to: Date,
+        calendar: Calendar
+    ) -> [Int: Double] {
+        var readings: [Date: Int] = [:]
+        for point in dataset.glucose where point.mgdl > 0 && point.date >= from && point.date < to {
+            if let key = calendar.dateInterval(of: .hour, for: point.date)?.start {
+                readings[key, default: 0] += 1
+            }
+        }
+        let relevant = spans.filter { $0.end > from && $0.start < to }
+        var byHour: [Int: [Double]] = [:]
+        for (hourStart, count) in readings where count >= 6 {
+            let hourEnd = hourStart.addingTimeInterval(3600)
+            guard !excluded.contains(where: { $0.start < hourEnd && $0.end > hourStart }) else { continue }
+            var units = smbUnits(dataset.insulin, start: hourStart, end: hourEnd)
+            slices(start: hourStart, end: hourEnd, spans: relevant, scheduledBasal: scheduledBasal, calendar: calendar) { _, _, value in
+                units += value
+            }
+            byHour[calendar.component(.hour, from: hourStart), default: []].append(units)
+        }
+        var result: [Int: Double] = [:]
+        for (hour, values) in byHour where values.count >= 3 {
+            result[hour] = RheosStats.median(values)
+        }
+        return result
+    }
+
+    /// Actual automatic insulin of the window against the usual amount for the same clock hours.
+    /// Nil when too little of the window has a usual value.
+    static func needRatio(
+        dataset: RheosDataset,
+        spans: [Span],
+        usual: [Int: Double],
+        scheduledBasal: [Double],
+        start: Date,
+        end: Date,
+        calendar: Calendar
+    ) -> (actual: Double, expected: Double)? {
+        var actual = 0.0
+        var expected = 0.0
+        var counted = 0.0
+        var total = 0.0
+        slices(start: start, end: end, spans: spans, scheduledBasal: scheduledBasal, calendar: calendar) { hour, hours, units in
+            total += hours
+            guard let perHour = usual[hour] else { return }
+            actual += units
+            expected += perHour * hours
+            counted += hours
+        }
+        actual += smbUnits(dataset.insulin, start: start, end: end) * (total > 0 ? counted / total : 0)
+        guard total > 0, counted / total >= 0.5, expected > 0.05 else { return nil }
+        return (actual, expected)
+    }
+}
+
+/// Outcome stats per preset, from the stored runs: time in range, lows, mean glucose and the
+/// insulin need against ordinary days. Presets with the same meaning („Sport“, „Wandern“) share
+/// one entry. Rows no longer in the 45-day data keep their last numbers.
+enum RheosPresetLearning {
+    static func key(for name: String) -> String {
+        RheosPresetMeaning.concept(of: name)?.rawValue ?? RheosPresetMeaning.fold(name)
+    }
+
+    static func outcomes(
+        dataset: RheosDataset,
+        scheduledBasal: [Double],
+        previous: [RheosPresetOutcome]?,
+        now: Date,
+        calendar: Calendar
+    ) -> [RheosPresetOutcome] {
+        // An active row and its later run entry can both be in the data; one run per start.
+        var runs: [RheosAdjustmentInterval] = []
+        for interval in dataset.adjustments.filter(\.isOverride).sorted(by: { $0.start < $1.start }) {
+            let end = interval.effectiveEnd(now: now)
+            guard end.timeIntervalSince(interval.start) >= 15 * 60 else { continue }
+            if let last = runs.last,
+               abs(last.start.timeIntervalSince(interval.start)) <= 120,
+               key(for: last.name) == key(for: interval.name) { continue }
+            runs.append(interval)
+        }
+        var result: [String: RheosPresetOutcome] = [:]
+        for old in previous ?? [] { result[old.key] = old }
+        guard !runs.isEmpty else { return Array(result.values).sorted { $0.key < $1.key } }
+
+        let spans = RheosInsulinWindow.tempSpans(dataset.insulin)
+        let excluded = RheosOverrideLearning.windows(dataset.adjustments, now: now)
+        let usual = RheosInsulinWindow.usualByHour(
+            dataset: dataset,
+            spans: spans,
+            scheduledBasal: scheduledBasal,
+            excluded: excluded,
+            from: now.addingTimeInterval(-15 * 86400),
+            to: now,
+            calendar: calendar
+        )
+        let glucose = dataset.glucose.filter { $0.mgdl > 0 }.sorted { $0.date < $1.date }
+        for (groupKey, group) in Dictionary(grouping: runs, by: { key(for: $0.name) }) {
+            var values: [Double] = []
+            var lows = 0
+            var hours = 0.0
+            var allInsulin = 0.0
+            var actual = 0.0
+            var expected = 0.0
+            for run in group {
+                let end = run.effectiveEnd(now: now)
+                hours += end.timeIntervalSince(run.start) / 3600
+                var previousPoint: RheosGlucosePoint?
+                for point in glucose where point.date >= run.start && point.date < end {
+                    values.append(point.mgdl)
+                    if point.mgdl < 70 {
+                        let fresh = previousPoint.map { $0.mgdl >= 70 || point.date.timeIntervalSince($0.date) > 30 * 60 } ?? true
+                        if fresh { lows += 1 }
+                    }
+                    previousPoint = point
+                }
+                var automatic = RheosInsulinWindow.smbUnits(dataset.insulin, start: run.start, end: end)
+                RheosInsulinWindow.slices(start: run.start, end: end, spans: spans, scheduledBasal: scheduledBasal, calendar: calendar) { _, _, units in
+                    automatic += units
+                }
+                let boluses = dataset.insulin.filter { $0.kind == "bolus" && $0.date >= run.start && $0.date < end }
+                allInsulin += automatic + boluses.map(\.units).reduce(0, +)
+                if let need = RheosInsulinWindow.needRatio(
+                    dataset: dataset,
+                    spans: spans,
+                    usual: usual,
+                    scheduledBasal: scheduledBasal,
+                    start: run.start,
+                    end: end,
+                    calendar: calendar
+                ) {
+                    actual += need.actual
+                    expected += need.expected
+                }
+            }
+            let count = Double(values.count)
+            result[groupKey] = RheosPresetOutcome(
+                key: groupKey,
+                name: group.last?.name ?? groupKey,
+                runs: group.count,
+                hours: hours,
+                timeInRange: count > 0 ? Double(values.filter { $0 >= 70 && $0 <= 180 }.count) / count * 100 : nil,
+                lowPercent: count > 0 ? Double(values.filter { $0 < 70 }.count) / count * 100 : nil,
+                lows: lows,
+                meanGlucose: RheosStats.mean(values),
+                insulinPerHour: hours > 0 ? allInsulin / hours : nil,
+                insulinNeedRatio: expected > 0.05 ? actual / expected : nil,
+                updatedAt: now
+            )
+        }
+        return Array(result.values).sorted { $0.key < $1.key }
+    }
+
+    static func line(_ outcome: RheosPresetOutcome) -> String {
+        func percent(_ value: Double?) -> String {
+            value.map { String(format: "%.0f %%", $0) } ?? "–"
+        }
+        let mean = outcome.meanGlucose.map { String(format: "%.0f mg/dL", $0) } ?? "–"
+        let need = outcome.insulinNeedRatio.map { String(format: "Insulinbedarf %+.0f %%", ($0 - 1) * 100) } ?? "Insulinbedarf –"
+        return "\(outcome.name): \(outcome.runs)× · \(String(format: "%.1f", outcome.hours)) h · TIR \(percent(outcome.timeInRange)) · unter 70 \(percent(outcome.lowPercent)) (\(outcome.lows)×) · Ø \(mean) · \(need)"
+    }
+}
+
+/// Several signals together: the illness early warning (`RheosIllness`, body and night signs), and
+/// a sustained resistance over hours, which is glucose above the loop's own forecast together with
+/// more automatic insulin than on ordinary days. Each is measured against the person's own data.
+/// It never doses and never starts a preset; while an illness is likely the base model holds still.
+enum RheosResistanceCheck {
+    /// Forecast horizon: the loop's eventual glucose against the reading this much later.
+    static let horizon: TimeInterval = 3 * 3600
+
+    static func assess(
+        dataset: RheosDataset,
+        scheduledBasal: [Double],
+        illness: RheosIllness.Warning?,
+        now: Date,
+        calendar: Calendar
+    ) -> RheosResistance {
+        let excluded = RheosOverrideLearning.windows(dataset.adjustments, now: now)
+        let glucose = dataset.glucose.filter { $0.mgdl > 0 }.sorted { $0.date < $1.date }
+        let dates = glucose.map(\.date)
+        func reading(at date: Date) -> Double? {
+            guard let index = RheosStats.nearestIndex(sortedDates: dates, to: date),
+                  abs(dates[index].timeIntervalSince(date)) <= 10 * 60 else { return nil }
+            return glucose[index].mgdl
+        }
+        func misses(from: Date, to: Date, skipExcluded: Bool) -> [Double] {
+            dataset.states.compactMap { state -> Double? in
+                guard state.date >= from, state.date < to, let eventual = state.eventualBG, eventual > 0,
+                      !(skipExcluded && RheosOverrideLearning.isExcluded(state.date, excluded)),
+                      let later = reading(at: state.date.addingTimeInterval(horizon)) else { return nil }
+                return later - eventual
+            }
+        }
+        let recentMisses = misses(from: now.addingTimeInterval(-6 * 3600 - horizon), to: now.addingTimeInterval(-horizon), skipExcluded: false)
+        let usualMisses = misses(from: now.addingTimeInterval(-15 * 86400), to: now.addingTimeInterval(-86400), skipExcluded: true)
+        var aboveForecast: Double?
+        if recentMisses.count >= 24, usualMisses.count >= 200,
+           let recent = RheosStats.median(recentMisses), let usual = RheosStats.median(usualMisses) {
+            aboveForecast = recent - usual
+        }
+
+        let spans = RheosInsulinWindow.tempSpans(dataset.insulin)
+        let usual = RheosInsulinWindow.usualByHour(
+            dataset: dataset,
+            spans: spans,
+            scheduledBasal: scheduledBasal,
+            excluded: excluded,
+            from: now.addingTimeInterval(-15 * 86400),
+            to: now.addingTimeInterval(-86400),
+            calendar: calendar
+        )
+        let need = RheosInsulinWindow.needRatio(
+            dataset: dataset,
+            spans: spans,
+            usual: usual,
+            scheduledBasal: scheduledBasal,
+            start: now.addingTimeInterval(-6 * 3600),
+            end: now,
+            calendar: calendar
+        )
+        let insulinRatio = need.map { $0.actual / $0.expected }
+
+        let sustained = (aboveForecast ?? 0) >= 25 && (insulinRatio ?? 0) >= 1.2
+        let some = (aboveForecast ?? 0) >= 15 || (insulinRatio ?? 0) >= 1.15
+        let signals = illness?.signals.count ?? 0
+        let flagged = illness?.flagged == true
+        let likely = (flagged && some) || (sustained && signals >= 1)
+
+        var parts: [String] = []
+        if let aboveForecast { parts.append(String(format: "Glukose %+.0f mg/dL gegen die Loop-Prognose", aboveForecast)) }
+        if let insulinRatio { parts.append(String(format: "Loop-Insulin %+.0f %% der letzten 6 h", (insulinRatio - 1) * 100)) }
+        if signals > 0 { parts.append("\(signals) Körper- oder Nachtzeichen") }
+        let detail = parts.isEmpty ? "zu wenig Daten" : parts.joined(separator: ", ")
+        let line: String
+        if likely {
+            line = "Mögliche Krankheit: \(detail). Das Basismodell lernt solange nicht. Preset „Krank“ nur, wenn du es bestätigst."
+        } else if sustained {
+            line = "Anhaltende Resistenz ohne Krankheitszeichen: \(detail)."
+        } else {
+            line = ""
+        }
+        return RheosResistance(
+            date: now,
+            aboveForecast: aboveForecast,
+            insulinRatio: insulinRatio,
+            sustained: sustained,
+            illnessSignals: signals,
+            illnessFlagged: flagged,
+            likely: likely,
+            line: line
+        )
     }
 }

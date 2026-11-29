@@ -723,22 +723,47 @@ enum HandyFreiPhone {
                     let existing = OverrideStored.fetchRequest()
                     existing.predicate = NSPredicate(format: "name == %@ AND date >= %@ AND date <= %@", name, date.addingTimeInterval(-120) as NSDate, date.addingTimeInterval(120) as NSDate)
                     if let found = try? context.fetch(existing), !found.isEmpty { continue }
+                    // The preset's own flags (ISF, CR, both, SMB off, target, schedule) come with the
+                    // log entry. An older watch build sent none; then they come from the saved
+                    // preset of that name, so the phone records what actually ran.
+                    let presetRequest = OverrideStored.fetchRequest()
+                    presetRequest.predicate = NSPredicate(format: "isPreset == YES")
+                    presetRequest.sortDescriptors = [NSSortDescriptor(key: "orderPosition", ascending: true)]
+                    let preset = RheosPresetMeaning.best(
+                        in: (try? context.fetch(presetRequest)) ?? [],
+                        name: name,
+                        key: { $0.name }
+                    )
+                    func flag(_ key: String, _ fallback: Bool?) -> Bool {
+                        if let value = entry[key] as? Bool { return value }
+                        if let value = entry[key] as? NSNumber { return value.boolValue }
+                        return fallback ?? false
+                    }
+                    func value(_ key: String, _ fallback: NSDecimalNumber?) -> NSDecimalNumber? {
+                        if let number = entry[key] as? NSNumber { return NSDecimalNumber(value: number.doubleValue) }
+                        return fallback
+                    }
                     let row = OverrideStored(context: context)
                     row.id = UUID().uuidString
                     row.name = name
                     row.date = date
-                    row.percentage = (entry["percentage"] as? NSNumber)?.doubleValue ?? 100
+                    row.percentage = (entry["percentage"] as? NSNumber)?.doubleValue ?? preset?.percentage ?? 100
                     row.duration = NSDecimalNumber(value: (entry["minutes"] as? NSNumber)?.doubleValue ?? 0)
-                    row.indefinite = row.duration?.doubleValue == 0
+                    row.indefinite = flag("indefinite", row.duration?.doubleValue == 0)
                     row.enabled = true
                     row.isPreset = false
                     row.isUploadedToNS = false
-                    row.smbIsOff = false
-                    row.isf = false
-                    row.cr = false
-                    row.isfAndCr = false
-                    row.advancedSettings = false
-                    row.smbIsScheduledOff = false
+                    row.smbIsOff = flag("smbIsOff", preset?.smbIsOff)
+                    row.isf = flag("isf", preset?.isf)
+                    row.cr = flag("cr", preset?.cr)
+                    row.isfAndCr = flag("isfAndCr", preset?.isfAndCr)
+                    row.advancedSettings = flag("advancedSettings", preset?.advancedSettings)
+                    row.smbIsScheduledOff = flag("smbIsScheduledOff", preset?.smbIsScheduledOff)
+                    row.target = value("target", preset?.target)
+                    row.smbMinutes = value("smbMinutes", preset?.smbMinutes)
+                    row.uamMinutes = value("uamMinutes", preset?.uamMinutes)
+                    row.start = value("start", preset?.start)
+                    row.end = value("end", preset?.end)
                 } else if kind == "overrideStop" {
                     let recent = OverrideStored.fetchRequest()
                     recent.predicate = NSPredicate(format: "isPreset == NO AND enabled == YES")

@@ -90,6 +90,28 @@ enum RheosWake {
         return .unclear
     }
 
+    /// Wake-up times from Health's sleep segments. The dataset holds one interval per sleep stage
+    /// (core, deep, REM …), so a night has dozens of them; each end is not a wake. Segments closer
+    /// than an hour are one night, a night needs at least three hours of sleep (no naps), and the
+    /// night's last end is the wake time.
+    static func wakeTimes(sleep: [RheosSleepInterval]) -> [Date] {
+        let asleep = sleep
+            .filter { RheosSleepNights.asleepStages.contains($0.stage) && $0.end > $0.start }
+            .sorted { $0.start < $1.start }
+        var nights: [(start: Date, end: Date, spans: [(start: Date, end: Date)])] = []
+        for segment in asleep {
+            if let last = nights.last, segment.start.timeIntervalSince(last.end) <= RheosSleepNights.maximumGap {
+                nights[nights.count - 1].end = max(last.end, segment.end)
+                nights[nights.count - 1].spans.append((start: segment.start, end: segment.end))
+            } else {
+                nights.append((start: segment.start, end: segment.end, spans: [(start: segment.start, end: segment.end)]))
+            }
+        }
+        return nights
+            .filter { RheosSleepNights.unionHours($0.spans) >= RheosSleepNights.minimumNightHours }
+            .map { $0.end }
+    }
+
     static func samples(glucose: [RheosGlucosePoint], sleepEnds: [Date], calendar: Calendar) -> [RheosWakeSample] {
         sleepEnds.compactMap { wake in
             let hour = calendar.component(.hour, from: wake)
@@ -120,25 +142,35 @@ enum RheosWake {
 
     /// Feet-on-the-floor window: 15 to 120 minutes after waking, basal up and ISF down, inside the band.
     /// Schatten returns the same numbers with `apply` false so they are only logged.
+    ///
+    /// The factor vectors are indexed by clock hour. `currentHour` is the clock hour of `now`; the
+    /// hours raised are the clock hours from now to the end of the window (at most two). Older code
+    /// used the hours since waking (0 or 1) as the index, which raised midnight and 1 am instead.
     static func window(
         factors: RheosHourlyFactors,
         minutesSinceWake: Double?,
+        currentHour: Int,
         kind: RheosWakeKind,
         enabled: Bool,
         confirmed: Bool,
         modeIsScharf: Bool,
         band: ClosedRange<Double>
     ) -> (factors: RheosHourlyFactors, apply: Bool, line: String) {
-        guard kind == .feetOnFloor, let minutes = minutesSinceWake, minutes >= 15, minutes <= 120 else {
+        guard kind == .feetOnFloor, let minutes = minutesSinceWake, minutes >= 15, minutes <= 120,
+              currentHour >= 0, currentHour < 24 else {
             return (factors, false, "")
         }
         var copy = factors
-        let hour = min(23, max(0, Int(minutes / 60)))
-        if copy.basal.count == 24 {
-            copy.basal[hour] = min(max(copy.basal[hour] * 1.1, band.lowerBound), band.upperBound)
-        }
-        if copy.isf.count == 24 {
-            copy.isf[hour] = min(max(copy.isf[hour] / 1.1, band.lowerBound), band.upperBound)
+        // Minutes left in the window decide whether it reaches into the next clock hour too.
+        let remaining = 120 - minutes
+        let hours = remaining >= 60 ? [currentHour, (currentHour + 1) % 24] : [currentHour]
+        for hour in hours {
+            if copy.basal.count == 24 {
+                copy.basal[hour] = min(max(copy.basal[hour] * 1.1, band.lowerBound), band.upperBound)
+            }
+            if copy.isf.count == 24 {
+                copy.isf[hour] = min(max(copy.isf[hour] / 1.1, band.lowerBound), band.upperBound)
+            }
         }
         let apply = enabled && confirmed && modeIsScharf
         let line = apply
@@ -175,6 +207,52 @@ enum RheosAutosensCap {
         capped.basal = factors.basal.map { min(max($0, basalLow), basalHigh) }
         capped.isf = factors.isf.map { min(max($0, isfLow), isfHigh) }
         return capped
+    }
+}
+
+/// Autosens (and Dynamic ISF, whose ratio Trio reports the same way) already react to a change in
+/// sensitivity. When Rheos points the same way, the part autosens covers is taken out of the Rheos
+/// factor, so one resistance is not applied twice: basal 1.2 with autosens 1.1 becomes 1.2 / 1.1.
+/// A factor never crosses 1 by this, and factors pointing the other way stay as they are.
+/// The carb ratio is not touched by autosens and stays.
+enum RheosDoubleCount {
+    static func discount(_ factors: RheosHourlyFactors, autosensRatio: Double?, band: ClosedRange<Double>) -> RheosHourlyFactors {
+        guard let ratio = autosensRatio, ratio.isFinite, ratio > 0, abs(ratio - 1) > 0.000_1,
+              factors.basal.count == 24, factors.isf.count == 24 else { return factors }
+        var copy = factors
+        copy.basal = factors.basal.map { basal -> Double in
+            let value: Double
+            if basal > 1, ratio > 1 {
+                value = max(1, basal / ratio)
+            } else if basal < 1, ratio < 1 {
+                value = min(1, basal / ratio)
+            } else {
+                value = basal
+            }
+            return min(max(value, band.lowerBound), band.upperBound)
+        }
+        // ISF below 1 means more insulin, as autosens above 1 does (it divides ISF by the ratio).
+        copy.isf = factors.isf.map { isf -> Double in
+            let value: Double
+            if isf < 1, ratio > 1 {
+                value = min(1, isf * ratio)
+            } else if isf > 1, ratio < 1 {
+                value = max(1, isf * ratio)
+            } else {
+                value = isf
+            }
+            return min(max(value, band.lowerBound), band.upperBound)
+        }
+        return copy
+    }
+
+    /// Mean share of the Rheos basal and ISF movement that autosens already covers, 0…1. For the text.
+    static func coveredShare(_ factors: RheosHourlyFactors, autosensRatio: Double?, band: ClosedRange<Double>) -> Double {
+        let discounted = discount(factors, autosensRatio: autosensRatio, band: band)
+        let before = (factors.basal + factors.isf).map { abs($0 - 1) }.reduce(0, +)
+        guard before > 0.000_1 else { return 0 }
+        let after = (discounted.basal + discounted.isf).map { abs($0 - 1) }.reduce(0, +)
+        return min(1, max(0, 1 - after / before))
     }
 }
 

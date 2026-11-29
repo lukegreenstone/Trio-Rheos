@@ -43,6 +43,14 @@ struct RheosStateDocument: Codable, Equatable {
     var uamAnsweredAt: Date? = nil
     /// Latest step-window reading. Shadow text only. Missing on older files.
     var activity: RheosActivitySnapshot? = nil
+    /// Applied changes for the Protokoll, with old and new values for undo. Missing on older files.
+    var changeLog: [RheosChangeRecord]? = nil
+    /// Outcome stats per preset, learned apart from the base model. Missing on older files.
+    var presetOutcomes: [RheosPresetOutcome]? = nil
+    /// Limits beyond ±30 % proposed in the chat, open or decided. Missing on older files.
+    var capProposals: [RheosCapProposal]? = nil
+    /// Latest resistance and illness assessment. Missing on older files.
+    var resistance: RheosResistance? = nil
 
     static let empty = RheosStateDocument(
         schemaVersion: RheosSchema.current,

@@ -1026,7 +1026,22 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                 ackCode: .genericSuccess
             )
         case let .confirm(kind, note, suggestionID):
-            let text = await rheosCoordinator.confirmKind(kind: kind, note: note, suggestionID: suggestionID)
+            // A note or a suggestion tap only stores the note. It never starts a preset by itself.
+            let text = await rheosCoordinator.confirmKind(
+                kind: kind,
+                note: note,
+                suggestionID: suggestionID,
+                startPreset: false
+            )
+            sendAcknowledgment(toWatch: true, message: text, ackCode: .genericSuccess)
+        case let .startPreset(kind, note, suggestionID):
+            // Only the watch's explicit „Preset starten“ confirmation lands here.
+            let text = await rheosCoordinator.confirmKind(
+                kind: kind,
+                note: note,
+                suggestionID: suggestionID,
+                startPreset: true
+            )
             sendAcknowledgment(toWatch: true, message: text, ackCode: .genericSuccess)
         case let .reject(kind, note, suggestionID):
             let text = rheosCoordinator.reject(kind: kind, note: note, suggestionID: suggestionID)
@@ -1313,6 +1328,10 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
     }
 
     private func handleActivateOverride(_ presetName: String) {
+        guard !RheosCoordinator.handyFreiRunning else {
+            sendAcknowledgment(toWatch: false, message: RheosCoordinator.handyFreiRefusal, ackCode: .genericFailure)
+            return
+        }
         Task {
             do {
                 let outcome = try await adjustmentManager.activateOverride(.presetName(presetName), source: .watch)
@@ -1341,6 +1360,10 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
     }
 
     private func handleActivateTempTarget(_ presetName: String) {
+        guard !RheosCoordinator.handyFreiRunning else {
+            sendAcknowledgment(toWatch: false, message: RheosCoordinator.handyFreiRefusal, ackCode: .genericFailure)
+            return
+        }
         Task {
             do {
                 let outcome = try await adjustmentManager.activateTempTarget(.presetName(presetName), source: .watch)

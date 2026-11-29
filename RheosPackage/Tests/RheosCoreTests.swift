@@ -28,6 +28,112 @@ final class RheosCoreTests: XCTestCase {
         XCTAssertEqual(hugeStep.sanitized().maxContextNudge, 0.20, accuracy: 0.000_1)
     }
 
+    func testRheosStaysWithinThirtyPercentUnlessConfirmed() {
+        let wide = RheosBounds(minimumMultiplier: 0.4, maximumMultiplier: 2.0)
+        XCTAssertEqual(wide.effectiveRange(autosensMin: 0.4, autosensMax: 2.0), 0.7 ... 1.3)
+        XCTAssertNil(RheosCaps.proposal(factor: 1.25, reason: "", now: Date()))
+        let proposal = RheosCaps.proposal(factor: 1.5, reason: "Krank, Chat", now: Date())
+        XCTAssertNotNil(proposal)
+        let confirmed = RheosCaps.applying(proposal!, to: wide)
+        XCTAssertEqual(confirmed.effectiveRange(autosensMin: 0.4, autosensMax: 2.0).upperBound, 1.5, accuracy: 0.000_1)
+        // Trio's autosens max still bounds a confirmed limit.
+        XCTAssertEqual(confirmed.effectiveRange(autosensMin: 0.7, autosensMax: 1.2).upperBound, 1.2, accuracy: 0.000_1)
+    }
+
+    func testDoubleCountDiscountsWhatAutosensCovers() {
+        let factors = RheosHourlyFactors(
+            basal: Array(repeating: 1.2, count: 24),
+            isf: Array(repeating: 0.8, count: 24),
+            carbRatio: Array(repeating: 0.9, count: 24)
+        )
+        let same = RheosDoubleCount.discount(factors, autosensRatio: 1.1, band: 0.7 ... 1.3)
+        XCTAssertEqual(same.basal[3], 1.2 / 1.1, accuracy: 0.000_1)
+        XCTAssertEqual(same.isf[3], 0.88, accuracy: 0.000_1)
+        XCTAssertEqual(same.carbRatio[3], 0.9, accuracy: 0.000_1)
+        let covered = RheosDoubleCount.discount(factors, autosensRatio: 1.3, band: 0.7 ... 1.3)
+        XCTAssertEqual(covered.basal[3], 1, accuracy: 0.000_1)
+        XCTAssertEqual(covered.isf[3], 1, accuracy: 0.000_1)
+        let opposite = RheosDoubleCount.discount(factors, autosensRatio: 0.9, band: 0.7 ... 1.3)
+        XCTAssertEqual(opposite.basal[3], 1.2, accuracy: 0.000_1)
+        XCTAssertEqual(RheosDoubleCount.discount(factors, autosensRatio: 1, band: 0.7 ... 1.3), factors)
+    }
+
+    func testPresetLookupByMeaning() {
+        let names = ["Auftritte", "Krank", "Sport"]
+        XCTAssertEqual(RheosPresetMeaning.best(in: names, name: "krank", key: { $0 }), "Krank")
+        XCTAssertEqual(RheosPresetMeaning.best(in: names, name: "Grippe", key: { $0 }), "Krank")
+        XCTAssertEqual(RheosPresetMeaning.best(in: names, name: "Erkältet", key: { $0 }), "Krank")
+        XCTAssertEqual(RheosPresetMeaning.best(in: names, name: "Wanderschaft", key: { $0 }), "Sport")
+        XCTAssertEqual(RheosPresetMeaning.best(in: names, name: "WORKOUT", key: { $0 }), "Sport")
+        XCTAssertEqual(RheosPresetMeaning.best(in: names, name: "Showtime", key: { $0 }), "Auftritte")
+        XCTAssertEqual(RheosPresetMeaning.best(in: names, name: "Bühne", key: { $0 }), "Auftritte")
+        XCTAssertEqual(RheosPresetMeaning.best(in: ["Grippe", "Krank"], name: "Krank", key: { $0 }), "Krank")
+        XCTAssertNil(RheosPresetMeaning.best(in: names, name: "Simning", key: { $0 }))
+    }
+
+    func testWatchNoteNeverStartsAPreset() {
+        let note = RheosWatchMessages.action(RheosWatchFields(decision: "confirm", kind: "sport", note: "Sport"))
+        XCTAssertEqual(note, .confirm(kind: "sport", note: "Sport", suggestionID: nil))
+        let start = RheosWatchMessages.action(RheosWatchFields(decision: "start-preset", kind: "krank", note: "ok"))
+        XCTAssertEqual(start, .startPreset(kind: "krank", note: "ok", suggestionID: nil))
+        XCTAssertNil(RheosWatchMessages.action(RheosWatchFields(decision: "start-preset", kind: "snack", note: "")))
+    }
+
+    func testOverridesLeaveBaseLearningAndFreezeIt() {
+        let start = date(day: 10, hour: 8)
+        var dataset = RheosDataset()
+        dataset.glucose = (0 ..< 24 * 12).map { step in
+            RheosGlucosePoint(date: date(day: 10, hour: 0).addingTimeInterval(Double(step) * 300), mgdl: 120)
+        }
+        dataset.adjustments = [RheosAdjustmentInterval(
+            id: "run", name: "Sport", kind: "overrideRun", start: start, end: start.addingTimeInterval(2 * 3600)
+        )]
+        let now = date(day: 11, hour: 0)
+        let base = RheosOverrideLearning.baseLearningSet(dataset, now: now)
+        XCTAssertFalse(base.glucose.contains { $0.date >= start && $0.date < start.addingTimeInterval(6 * 3600) })
+        XCTAssertTrue(base.glucose.contains { $0.date >= start.addingTimeInterval(6 * 3600) })
+        XCTAssertNil(RheosOverrideLearning.activeOverride(dataset.adjustments, now: now))
+        let running = RheosAdjustmentInterval(
+            id: "live", name: "Krank", kind: "override", start: now.addingTimeInterval(-600), minutes: 60, indefinite: false
+        )
+        XCTAssertNotNil(RheosOverrideLearning.activeOverride([running], now: now))
+        XCTAssertNil(RheosOverrideLearning.activeOverride([running], now: now.addingTimeInterval(3600)))
+
+        let outcomes = RheosPresetLearning.outcomes(dataset: dataset, scheduledBasal: [], previous: nil, now: now, calendar: calendar)
+        XCTAssertEqual(outcomes.first?.key, "sport")
+        XCTAssertEqual(outcomes.first?.timeInRange ?? 0, 100, accuracy: 0.1)
+        XCTAssertEqual(outcomes.first?.lows, 0)
+    }
+
+    func testWakeTimesAreOnePerNight() {
+        let night = date(day: 5, hour: 23)
+        let sleep = (0 ..< 8).map { index in
+            RheosSleepInterval(
+                id: "s\(index)",
+                start: night.addingTimeInterval(Double(index) * 3600),
+                end: night.addingTimeInterval(Double(index) * 3600 + 3000),
+                stage: index % 2 == 0 ? "core" : "deep"
+            )
+        }
+        let nap = RheosSleepInterval(id: "nap", start: date(day: 6, hour: 14), end: date(day: 6, hour: 15), stage: "core")
+        let wakes = RheosWake.wakeTimes(sleep: sleep + [nap])
+        XCTAssertEqual(wakes.count, 1)
+        XCTAssertEqual(wakes.first, night.addingTimeInterval(7 * 3600 + 3000))
+    }
+
+    func testChangeLogUndoesOnlyTheNewest() {
+        let old = RheosHourlyFactors.identity
+        var new = RheosHourlyFactors.identity
+        new.basal = Array(repeating: 1.05, count: 24)
+        XCTAssertTrue(RheosChangeLog.materiallyDifferent(old, new))
+        let first = RheosChangeRecord(id: "a", date: Date(), kind: "factors", what: "", old: "", new: "", reason: "", undoable: true)
+        let second = RheosChangeRecord(id: "b", date: Date(), kind: "factors", what: "", old: "", new: "", reason: "", undoable: true)
+        let log = [first, second]
+        XCTAssertFalse(RheosChangeLog.canUndo(first, in: log))
+        XCTAssertTrue(RheosChangeLog.canUndo(second, in: log))
+        XCTAssertTrue(RheosChangeLog.describe(old: old, new: new).what.contains("Basal"))
+    }
+
     func testScaleRespectsBasalCeilingAndIsfFloor() {
         let band = 0.7 ... 1.2
         let capped = RheosApplicationPoint.scale(
@@ -1184,6 +1290,7 @@ final class RheosCoreTests: XCTestCase {
         let shadow = RheosWake.window(
             factors: .identity,
             minutesSinceWake: 40,
+            currentHour: 7,
             kind: .feetOnFloor,
             enabled: true,
             confirmed: false,
@@ -1194,6 +1301,7 @@ final class RheosCoreTests: XCTestCase {
         let live = RheosWake.window(
             factors: .identity,
             minutesSinceWake: 40,
+            currentHour: 7,
             kind: .feetOnFloor,
             enabled: true,
             confirmed: true,
@@ -1201,8 +1309,24 @@ final class RheosCoreTests: XCTestCase {
             band: 0.7 ... 1.2
         )
         XCTAssertTrue(live.apply)
-        XCTAssertGreaterThan(live.factors.basal[0], 1)
-        XCTAssertLessThan(live.factors.isf[0], 1)
+        // The clock hours of the window move, not midnight.
+        XCTAssertGreaterThan(live.factors.basal[7], 1)
+        XCTAssertLessThan(live.factors.isf[7], 1)
+        XCTAssertGreaterThan(live.factors.basal[8], 1)
+        XCTAssertEqual(live.factors.basal[0], 1, accuracy: 0.000_1)
+        XCTAssertEqual(live.factors.isf[0], 1, accuracy: 0.000_1)
+        let late = RheosWake.window(
+            factors: .identity,
+            minutesSinceWake: 100,
+            currentHour: 9,
+            kind: .feetOnFloor,
+            enabled: true,
+            confirmed: true,
+            modeIsScharf: true,
+            band: 0.7 ... 1.2
+        )
+        XCTAssertGreaterThan(late.factors.basal[9], 1)
+        XCTAssertEqual(late.factors.basal[10], 1, accuracy: 0.000_1)
 
         let learned = RheosHourlyFactors(
             basal: Array(repeating: 1.1, count: 24),

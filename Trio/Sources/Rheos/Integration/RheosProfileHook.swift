@@ -52,6 +52,9 @@ enum RheosProfileHook {
         )
         var factors = decision.factors.clamped(to: band)
         if let autosensRatio {
+            // What autosens / Dynamic ISF already compensate is taken out first, then the product
+            // stays inside Trio's autosens limits.
+            factors = RheosDoubleCount.discount(factors, autosensRatio: double(autosensRatio), band: band)
             factors = RheosAutosensCap.cap(factors, autosensRatio: double(autosensRatio), band: band)
         }
         log(

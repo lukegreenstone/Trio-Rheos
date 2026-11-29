@@ -355,6 +355,19 @@ extension WatchState {
         sendToPhone(message, log: "⌚️ Rheos confirm \(kind)")
     }
 
+    /// Asks the phone to start the saved preset for `kind` ("sport", "showtime", "krank").
+    /// Sent only after the person confirmed it in the watch's own dialog. This is not a bolus.
+    func sendRheosStartPreset(kind: String, note: String) {
+        sendToPhone(
+            [
+                WatchMessageKeys.rheosDecision: "start-preset",
+                WatchMessageKeys.rheosKind: kind,
+                WatchMessageKeys.rheosNote: note
+            ],
+            log: "⌚️ Rheos start preset \(kind)"
+        )
+    }
+
     func sendRheosReject(kind: String, note: String, suggestionID: String) {
         sendToPhone(
             [

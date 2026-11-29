@@ -382,7 +382,8 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
             let request: NSFetchRequest<OverrideStored> = OverrideStored.fetchRequest()
             request.predicate = NSPredicate(format: "isPreset == %@", true as NSNumber)
             request.sortDescriptors = [NSSortDescriptor(key: "orderPosition", ascending: true)]
-            guard let row = try context.fetch(request).first(where: { $0.name?.matchesPresetName(name) == true }) else {
+            let rows = try context.fetch(request)
+            guard let row = RheosPresetMeaning.best(in: rows, name: name, key: { $0.name }) else {
                 throw AdjustmentError.presetNotFound(name)
             }
             return row
@@ -407,7 +408,8 @@ final class BaseAdjustmentManager: AdjustmentManager, Injectable, @unchecked Sen
             let request: NSFetchRequest<TempTargetStored> = TempTargetStored.fetchRequest()
             request.predicate = NSPredicate(format: "isPreset == %@", true as NSNumber)
             request.sortDescriptors = [NSSortDescriptor(key: "orderPosition", ascending: true)]
-            guard let row = try context.fetch(request).first(where: { $0.name?.matchesPresetName(name) == true }) else {
+            let rows = try context.fetch(request)
+            guard let row = RheosPresetMeaning.best(in: rows, name: name, key: { $0.name }) else {
                 throw AdjustmentError.presetNotFound(name)
             }
             return row
@@ -439,11 +441,8 @@ private actor AdjustmentSerializer {
 
 // MARK: - Helpers
 
-private extension String {
-    func matchesPresetName(_ name: String) -> Bool {
-        trimmingCharacters(in: .whitespacesAndNewlines) == name.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
+// Preset names: exact first, then ignoring case and diacritics, then by meaning
+// („Grippe“ finds „Krank“, „Wandern“ finds „Sport“, „Gig“ finds „Auftritte“). See `RheosPresetMeaning`.
 
 private extension AdjustmentSummary {
     init(row: OverrideStored, startDate: Date, endDate: Date?) {

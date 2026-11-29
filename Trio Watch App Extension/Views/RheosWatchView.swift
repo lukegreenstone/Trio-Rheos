@@ -7,6 +7,9 @@ struct RheosWatchView: View {
     @State private var style = "vibrateOnly"
     @State private var customMinutes = 90
     @State private var reply = ""
+    /// Preset kind waiting for the confirmation dialog. Only a "Starten" there sends the request.
+    @State private var pendingPreset: String?
+    @State private var showPresetDialog = false
 
     var body: some View {
         ScrollView {
@@ -62,6 +65,19 @@ struct RheosWatchView: View {
                 Button("Alkohol") { state.sendRheosConfirm(kind: "alcohol", note: "Alkohol") }
                 Button("Stress") { state.sendRheosConfirm(kind: "stress", note: "Stress") }
 
+                Text("Preset starten")
+                    .font(.caption)
+                    .padding(.top, 4)
+                Text("Notizen starten kein Preset. Das geht nur hier, nach Bestätigung.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                ForEach(["sport", "showtime", "krank"], id: \.self) { kind in
+                    Button("\(Self.presetTitle(kind)) starten …") {
+                        pendingPreset = kind
+                        showPresetDialog = true
+                    }
+                }
+
                 ForEach(state.rheosSuggestions) { suggestion in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(suggestion.title).font(.caption).bold()
@@ -100,6 +116,26 @@ struct RheosWatchView: View {
                 }
             }
             .padding(.horizontal, 4)
+        }
+        .confirmationDialog("Preset wirklich starten?", isPresented: $showPresetDialog, titleVisibility: .visible) {
+            Button("Starten") {
+                if let kind = pendingPreset {
+                    state.sendRheosStartPreset(kind: kind, note: "Preset von der Uhr bestätigt")
+                }
+                pendingPreset = nil
+            }
+            Button("Abbrechen", role: .cancel) {
+                pendingPreset = nil
+            }
+        }
+    }
+
+    private static func presetTitle(_ kind: String) -> String {
+        switch kind {
+        case "sport": return "Sport"
+        case "showtime": return "Auftritte"
+        case "krank": return "Krank"
+        default: return kind
         }
     }
 }

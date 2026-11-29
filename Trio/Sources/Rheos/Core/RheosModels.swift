@@ -17,6 +17,10 @@ struct RheosBounds: Codable, Equatable {
     var minimumDays: Int = 14
     var minimumGlucoseSamples: Int = 500
     var minimumImprovement: Double = 0.02
+    /// Limits beyond Rheos' own ±30 % (`RheosCaps.autonomous`). Set only when the person confirmed a
+    /// chat proposal (`RheosCaps.applying`). Nil in older files and by default.
+    var confirmedMinimum: Double? = nil
+    var confirmedMaximum: Double? = nil
 
     func sanitized() -> RheosBounds {
         var copy = self
@@ -40,11 +44,39 @@ struct RheosBounds: Codable, Equatable {
         copy.minimumGlucoseSamples = max(copy.minimumGlucoseSamples, 200)
         let improvement = copy.minimumImprovement.isFinite ? copy.minimumImprovement : 0.02
         copy.minimumImprovement = min(max(improvement, 0), 0.5)
+        if let confirmed = copy.confirmedMinimum {
+            copy.confirmedMinimum = confirmed.isFinite
+                ? min(max(confirmed, RheosCaps.absolute.lowerBound), RheosCaps.autonomous.lowerBound)
+                : nil
+        }
+        if let confirmed = copy.confirmedMaximum {
+            copy.confirmedMaximum = confirmed.isFinite
+                ? max(min(confirmed, RheosCaps.absolute.upperBound), RheosCaps.autonomous.upperBound)
+                : nil
+        }
         return copy
     }
 
-    /// Intersection of the configured band with Trio's current autosens window.
+    /// The widest range Rheos may use: ±30 % on its own, more only where the person confirmed it.
+    var capRange: ClosedRange<Double> {
+        let low = confirmedMinimum.map { min(max($0, RheosCaps.absolute.lowerBound), RheosCaps.autonomous.lowerBound) }
+            ?? RheosCaps.autonomous.lowerBound
+        let high = confirmedMaximum.map { max(min($0, RheosCaps.absolute.upperBound), RheosCaps.autonomous.upperBound) }
+            ?? RheosCaps.autonomous.upperBound
+        return low ... high
+    }
+
+    /// Intersection of the configured band with Trio's current autosens window, and never wider
+    /// than `capRange` (±30 % unless the person confirmed more).
     func effectiveRange(autosensMin: Double, autosensMax: Double) -> ClosedRange<Double> {
+        let range = autosensRange(autosensMin: autosensMin, autosensMax: autosensMax)
+        let cap = capRange
+        let lower = min(max(range.lowerBound, cap.lowerBound), cap.upperBound)
+        let upper = max(min(range.upperBound, cap.upperBound), cap.lowerBound)
+        return min(lower, upper) ... max(lower, upper)
+    }
+
+    private func autosensRange(autosensMin: Double, autosensMax: Double) -> ClosedRange<Double> {
         var low = autosensMin
         var high = autosensMax
         if !low.isFinite || !high.isFinite || low <= 0 || high <= 0 {
@@ -227,6 +259,30 @@ struct RheosAdjustmentInterval: Codable, Equatable, Identifiable {
     var end: Date? = nil
     var percent: Double? = nil
     var targetMgdl: Double? = nil
+    /// Planned length of a running override, so an expired row is not taken as still active.
+    /// Nil in older files.
+    var minutes: Double? = nil
+    var indefinite: Bool? = nil
+
+    var isOverride: Bool { kind == "override" || kind == "overrideRun" }
+
+    /// When it ended or will end. A running override without a planned end counts until `now`.
+    func effectiveEnd(now: Date) -> Date {
+        if let end { return end }
+        if indefinite != true, let minutes, minutes > 0 {
+            return min(start.addingTimeInterval(minutes * 60), max(now, start))
+        }
+        return max(now, start)
+    }
+
+    func isActive(at now: Date) -> Bool {
+        guard start <= now else { return false }
+        if let end { return end > now }
+        if indefinite != true, let minutes, minutes > 0 {
+            return start.addingTimeInterval(minutes * 60) > now
+        }
+        return true
+    }
 }
 
 struct RheosNote: Codable, Equatable {
@@ -488,4 +544,257 @@ enum RheosFactorKind: Equatable {
     case basal
     case isf
     case carbRatio
+}
+
+/// How far Rheos may move a factor. On its own Rheos stays within ±30 % of the profile
+/// (0.7–1.3). Anything beyond needs a chat proposal the person confirmed, and even then stays inside
+/// `absolute` and inside Trio's autosens min/max.
+enum RheosCaps {
+    static let autonomous: ClosedRange<Double> = 0.7 ... 1.3
+    static let absolute: ClosedRange<Double> = 0.5 ... 2.0
+
+    static func needsConfirmation(_ factor: Double) -> Bool {
+        !autonomous.contains(factor)
+    }
+
+    /// A proposal for the chat when `factor` lies beyond ±30 %. Nil when Rheos may do it alone.
+    static func proposal(factor: Double, reason: String, now: Date) -> RheosCapProposal? {
+        guard factor.isFinite, needsConfirmation(factor) else { return nil }
+        let clamped = min(max(factor, absolute.lowerBound), absolute.upperBound)
+        return RheosCapProposal(
+            id: "cap-\(Int(now.timeIntervalSince1970))-\(Int((clamped * 100).rounded()))",
+            createdAt: now,
+            minimum: clamped < 1 ? clamped : nil,
+            maximum: clamped > 1 ? clamped : nil,
+            reason: String(reason.prefix(300))
+        )
+    }
+
+    /// The bounds after the person confirmed `proposal`. The band follows the new limit.
+    static func applying(_ proposal: RheosCapProposal, to bounds: RheosBounds) -> RheosBounds {
+        var copy = bounds
+        if let minimum = proposal.minimum {
+            copy.confirmedMinimum = minimum
+            copy.minimumMultiplier = min(copy.minimumMultiplier, minimum)
+        }
+        if let maximum = proposal.maximum {
+            copy.confirmedMaximum = maximum
+            copy.maximumMultiplier = max(copy.maximumMultiplier, maximum)
+        }
+        return copy.sanitized()
+    }
+
+    static func describe(_ proposal: RheosCapProposal) -> String {
+        var parts: [String] = []
+        if let minimum = proposal.minimum { parts.append("untere Grenze \(RheosChangeLog.number(minimum))") }
+        if let maximum = proposal.maximum { parts.append("obere Grenze \(RheosChangeLog.number(maximum))") }
+        return parts.joined(separator: ", ")
+    }
+}
+
+/// A limit beyond ±30 % that Rheos may only use after the person said yes in the chat.
+struct RheosCapProposal: Codable, Equatable, Identifiable {
+    var id: String
+    var createdAt: Date
+    var minimum: Double?
+    var maximum: Double?
+    var reason: String
+    /// "open", "confirmed" or "rejected". Nil reads as open.
+    var status: String? = nil
+    var decidedAt: Date? = nil
+
+    var isOpen: Bool { (status ?? "open") == "open" }
+}
+
+/// One applied change for the Protokoll on the iPhone. Old and new values are stored so the change
+/// can be undone.
+struct RheosChangeRecord: Codable, Equatable, Identifiable {
+    var id: String
+    var date: Date
+    /// "factors", "basalProfile", "limit" or "undo".
+    var kind: String
+    var what: String
+    var old: String
+    var new: String
+    var reason: String
+    var previousFactors: RheosHourlyFactors? = nil
+    var newFactors: RheosHourlyFactors? = nil
+    /// Basal profile before the change: minutes after midnight and U/h.
+    var previousBasalMinutes: [Int]? = nil
+    var previousBasalRates: [Double]? = nil
+    var previousBounds: RheosBounds? = nil
+    var undoable: Bool? = nil
+    var undoneAt: Date? = nil
+}
+
+enum RheosChangeLog {
+    static let limit = 500
+
+    static func appending(_ log: [RheosChangeRecord]?, _ record: RheosChangeRecord) -> [RheosChangeRecord] {
+        var copy = log ?? []
+        copy.append(record)
+        if copy.count > limit { copy.removeFirst(copy.count - limit) }
+        return copy
+    }
+
+    static func materiallyDifferent(_ old: RheosHourlyFactors, _ new: RheosHourlyFactors, threshold: Double = 0.005) -> Bool {
+        func differs(_ a: [Double], _ b: [Double]) -> Bool {
+            guard a.count == b.count else { return true }
+            return zip(a, b).contains { abs($0 - $1) > threshold }
+        }
+        return differs(old.basal, new.basal) || differs(old.isf, new.isf) || differs(old.carbRatio, new.carbRatio)
+    }
+
+    /// What changed, and the means before and after, for one Protokoll row.
+    static func describe(old: RheosHourlyFactors, new: RheosHourlyFactors) -> (what: String, old: String, new: String) {
+        let rows: [(String, [Double], [Double])] = [
+            ("Basal", old.basal, new.basal),
+            ("ISF", old.isf, new.isf),
+            ("KH-Faktor", old.carbRatio, new.carbRatio)
+        ]
+        var names: [String] = []
+        var before: [String] = []
+        var after: [String] = []
+        for (name, a, b) in rows {
+            let changed = a.count != b.count || zip(a, b).contains { abs($0 - $1) > 0.005 }
+            guard changed else { continue }
+            names.append(name)
+            before.append("\(name) ×\(number(mean(a)))")
+            after.append("\(name) ×\(number(mean(b)))")
+        }
+        if names.isEmpty { return ("Rheos-Faktoren", "unverändert", "unverändert") }
+        return ("Rheos-Faktoren: " + names.joined(separator: ", "), before.joined(separator: " · "), after.joined(separator: " · "))
+    }
+
+    /// Only the newest change of a kind can be undone; older ones were overtaken by it.
+    static func canUndo(_ record: RheosChangeRecord, in log: [RheosChangeRecord]) -> Bool {
+        guard record.undoable == true, record.undoneAt == nil, record.kind != "undo" else { return false }
+        let newest = log.last { $0.kind == record.kind && $0.undoneAt == nil }
+        return newest?.id == record.id
+    }
+
+    static func mean(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 1 }
+        return values.reduce(0, +) / Double(values.count)
+    }
+
+    static func number(_ value: Double) -> String {
+        String(format: "%.2f", value).replacingOccurrences(of: ".", with: ",")
+    }
+}
+
+/// What Rheos learned about one preset while it ran: glucose and insulin during its runs. These
+/// stats stay apart from the base learning, which leaves override periods out.
+struct RheosPresetOutcome: Codable, Equatable, Identifiable {
+    var id: String { key }
+    /// `RheosPresetMeaning.Concept` raw value, or the folded name for other presets.
+    var key: String
+    var name: String
+    var runs: Int
+    var hours: Double
+    /// Percent of readings 70–180 mg/dL.
+    var timeInRange: Double?
+    /// Percent of readings under 70 mg/dL.
+    var lowPercent: Double?
+    /// Separate stretches under 70 mg/dL.
+    var lows: Int
+    var meanGlucose: Double?
+    /// All insulin during the runs, U/h.
+    var insulinPerHour: Double?
+    /// Automatic insulin (basal, temp basal, SMB) during the runs against the same clock hours on
+    /// ordinary days. 1.3 means 30 % more.
+    var insulinNeedRatio: Double?
+    var updatedAt: Date
+}
+
+/// Sustained resistance and the illness early warning taken together (`RheosResistanceCheck`).
+struct RheosResistance: Codable, Equatable {
+    var date: Date
+    /// mg/dL the glucose ran above the loop's own forecast, against what is usual for this person.
+    var aboveForecast: Double?
+    /// Automatic insulin of the last hours against the same hours on ordinary days.
+    var insulinRatio: Double?
+    var sustained: Bool
+    var illnessSignals: Int
+    var illnessFlagged: Bool
+    /// Several signals point to an illness. Base learning holds still while this is true.
+    var likely: Bool
+    var line: String
+}
+
+/// Preset names by meaning: „krank“, „Grippe“ and „sick“ all find the preset „Krank“. Folding
+/// ignores case and diacritics. An exact name always wins over a meaning.
+enum RheosPresetMeaning {
+    enum Concept: String, CaseIterable {
+        case krank
+        case sport
+        case auftritte
+
+        var presetName: String {
+            switch self {
+            case .krank: return "Krank"
+            case .sport: return "Sport"
+            case .auftritte: return "Auftritte"
+            }
+        }
+    }
+
+    static let synonyms: [Concept: [String]] = [
+        .krank: ["krank", "erkältet", "grippe", "fieber", "sick"],
+        .sport: ["sport", "wandern", "wanderung", "wanderschaft", "radfahren", "laufen", "training", "workout"],
+        .auftritte: ["auftritt", "auftritte", "gig", "konzert", "show", "showtime", "bühne"]
+    ]
+
+    static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "de_DE"))
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func tokens(_ text: String) -> [String] {
+        fold(text).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+
+    /// The meaning of a name, nil when none of the words is known.
+    static func concept(of name: String) -> Concept? {
+        let words = tokens(name)
+        guard !words.isEmpty else { return nil }
+        for concept in Concept.allCases {
+            let known = (synonyms[concept] ?? []).map(fold)
+            for word in words {
+                if known.contains(word) { return concept }
+                // „Erkältung“, „Sporttag“, „Trainingslauf“: a long stem is enough.
+                if known.contains(where: { $0.count >= 5 && word.hasPrefix($0) }) { return concept }
+                if concept == .krank, word.hasPrefix("erkalt") { return concept }
+            }
+        }
+        return nil
+    }
+
+    static func sameName(_ candidate: String, _ requested: String) -> Bool {
+        fold(candidate) == fold(requested)
+    }
+
+    /// Exact name first, then the same name ignoring case and diacritics, then the same meaning.
+    static func best<T>(in items: [T], name: String, key: (T) -> String?) -> T? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = items.first(where: { key($0)?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }) {
+            return exact
+        }
+        if let folded = items.first(where: { key($0).map { sameName($0, trimmed) } ?? false }) {
+            return folded
+        }
+        guard let wanted = concept(of: trimmed) else { return nil }
+        return items.first { key($0).flatMap(concept(of:)) == wanted }
+    }
+
+    /// Rheos announcement kinds that stand for a preset.
+    static func concept(forKind kind: String) -> Concept? {
+        switch kind {
+        case "krank": return .krank
+        case "sport": return .sport
+        case "showtime", "auftritt", "auftritte": return .auftritte
+        default: return concept(of: kind)
+        }
+    }
 }

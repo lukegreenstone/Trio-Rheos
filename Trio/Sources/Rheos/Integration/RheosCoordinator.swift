@@ -165,8 +165,23 @@ final class RheosCoordinator {
 
         store.saveDataset(dataset, now: now)
         let accepted = store.loadDocument().acceptedSignals
+        let basalByHour = scheduledBasalByHour()
+        // Illness early warning plus sustained resistance, before learning: a likely illness holds
+        // the base model still. A flag and a question only; it never doses and starts nothing.
+        let illnessWarning = RheosIllness.check(dataset: dataset, scheduledBasal: basalByHour, now: now, calendar: .current)
+        storeIllness(illnessWarning)
+        let resistance = RheosResistanceCheck.assess(
+            dataset: dataset,
+            scheduledBasal: basalByHour,
+            illness: illnessWarning,
+            now: now,
+            calendar: .current
+        )
         let fit = RheosCoreModel.fit(
-            dataset: RheosDataQuality.excludingUnusable(dataset, sites: store.patchSites(), calendar: .current, now: now),
+            dataset: RheosOverrideLearning.baseLearningSet(
+                RheosDataQuality.excludingUnusable(dataset, sites: store.patchSites(), calendar: .current, now: now),
+                now: now
+            ),
             targets: RheosTargetLoader.schedule(resolver: resolver),
             band: store.loadBounds().effectiveRange(autosensMin: autosensMin(), autosensMax: autosensMax()),
             acceptedSignals: accepted,
@@ -187,13 +202,12 @@ final class RheosCoordinator {
             wake: store.loadDocument().wake,
             sites: store.patchSites(),
             lateDigestion: store.loadDocument().lateDigestion,
-            scheduledBasal: scheduledBasalByHour(),
+            scheduledBasal: basalByHour,
             coreFit: fit,
+            resistance: resistance,
             now: now
         )
         store.saveDecision(decision)
-        // Illness early warning: a flag and a question for the chat and the watch. No dosing effect.
-        storeIllness(RheosIllness.check(dataset: dataset, scheduledBasal: scheduledBasalByHour(), now: now, calendar: .current))
         // Rheos Pilot replays the stored loops in shadow. It reads, scores and stores a report only.
         RheosPilot.save(RheosPilot.evaluate(
             dataset: dataset,
@@ -217,6 +231,15 @@ final class RheosCoordinator {
         if let latestActivity {
             recorded.activity = latestActivity
         }
+        recorded.resistance = resistance
+        // Each preset learns on its own, from its runs, apart from the base model.
+        recorded.presetOutcomes = RheosPresetLearning.outcomes(
+            dataset: dataset,
+            scheduledBasal: basalByHour,
+            previous: recorded.presetOutcomes,
+            now: now,
+            calendar: .current
+        )
         store.saveDocument(recorded)
         if let movement = RheosStepActivity.movementNote(
             status: RheosStepActivity.Status(rawValue: latestActivity?.status ?? "") ?? .unknown,
@@ -246,23 +269,225 @@ final class RheosCoordinator {
         promptExpiredPresets(now: now)
         recordHour(dataset: dataset, decision: decision, now: now)
         postUpkeep(dataset: dataset, now: now)
-        let ends = dataset.sleep.map(\.end)
+        // One wake per night: the end of the main sleep, not the end of every sleep-stage segment.
+        let ends = RheosWake.wakeTimes(sleep: dataset.sleep)
         updateWake(samples: RheosWake.samples(glucose: dataset.glucose, sleepEnds: ends, calendar: .current), lastWake: ends.max())
         refreshOpenUAM(dataset: dataset, now: now)
         replaceCare(care)
+        let before = store.loadApplied()?.factors
         if decision.applied {
             // Persist the slow model. The context nudge stays in the decision
             // the profile hook reads, and is recomputed next time.
-            store.saveApplied(RheosAppliedState(factors: decision.slowFactors ?? decision.factors, appliedAt: now))
+            let next = decision.slowFactors ?? decision.factors
+            store.saveApplied(RheosAppliedState(factors: next, appliedAt: now))
+            recordFactorChange(from: before ?? .identity, to: next, reason: decision.reason, undoable: true, now: now)
         } else {
             store.clearAppliedFactors()
+            if let before, !before.isIdentity {
+                recordFactorChange(from: before, to: .identity, reason: decision.reason, undoable: false, now: now)
+            }
         }
     }
 
-    /// Optional note. It does not change a preset and does not deliver insulin.
+    // MARK: Protokoll
+
+    /// Adds a Protokoll row when the applied factors really changed.
+    private func recordFactorChange(
+        from old: RheosHourlyFactors,
+        to new: RheosHourlyFactors,
+        reason: String,
+        undoable: Bool,
+        now: Date
+    ) {
+        guard RheosChangeLog.materiallyDifferent(old, new) else { return }
+        let text = RheosChangeLog.describe(old: old, new: new)
+        var state = RheosStore.shared.loadDocument()
+        state.changeLog = RheosChangeLog.appending(state.changeLog, RheosChangeRecord(
+            id: UUID().uuidString,
+            date: now,
+            kind: "factors",
+            what: text.what,
+            old: text.old,
+            new: text.new,
+            reason: String(reason.prefix(400)),
+            previousFactors: old,
+            newFactors: new,
+            undoable: undoable
+        ))
+        RheosStore.shared.saveDocument(state)
+    }
+
+    func changeLog() -> [RheosChangeRecord] {
+        RheosStore.shared.loadDocument().changeLog ?? []
+    }
+
+    func presetOutcomes() -> [RheosPresetOutcome] {
+        RheosStore.shared.loadDocument().presetOutcomes ?? []
+    }
+
+    func latestResistance() -> RheosResistance? {
+        RheosStore.shared.loadDocument().resistance
+    }
+
+    /// Synchronous so NSLock is not taken inside an async function.
+    private func refreshIsRunning() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isRefreshing
+    }
+
+    /// Restores the value before the change. Only the newest change of a kind, never while
+    /// Handy-frei runs. Rheos learns on from the restored value the next day.
+    func undoChange(id: String) async -> String {
+        guard !Self.handyFreiRunning else { return Self.handyFreiRefusal }
+        guard !refreshIsRunning() else {
+            return "Rheos rechnet gerade. Bitte in einer Minute noch einmal. Nichts geändert."
+        }
+        let state = RheosStore.shared.loadDocument()
+        let log = state.changeLog ?? []
+        guard let record = log.first(where: { $0.id == id }) else { return "Eintrag nicht gefunden. Nichts geändert." }
+        guard RheosChangeLog.canUndo(record, in: log) else {
+            return "Nur die letzte Änderung dieser Art lässt sich rückgängig machen. Nichts geändert."
+        }
+        let now = Date()
+        switch record.kind {
+        case "factors":
+            let restored = record.previousFactors ?? .identity
+            var next = RheosStore.shared.loadDocument()
+            next.applied = RheosAppliedState(factors: restored, appliedAt: now)
+            if var decision = next.decision {
+                let band = decision.bandMinimum ... max(decision.bandMinimum, decision.bandMaximum)
+                decision.factors = restored.clamped(to: band)
+                decision.slowFactors = restored
+                decision.reason = "Rückgängig gemacht: \(record.what) wieder \(record.old). " + decision.reason
+                next.decision = decision
+            }
+            next.changeLog = markUndone(next.changeLog, id: id, now: now, record: record)
+            RheosStore.shared.saveDocument(next)
+            return "Zurück auf \(record.old). Gilt ab dem nächsten Loop. Rheos lernt ab morgen von hier aus weiter. Kein Bolus."
+        case "limit":
+            guard let bounds = record.previousBounds else { return "Alter Wert fehlt. Nichts geändert." }
+            var next = RheosStore.shared.loadDocument()
+            next.bounds = bounds.sanitized()
+            next.changeLog = markUndone(next.changeLog, id: id, now: now, record: record)
+            RheosStore.shared.saveDocument(next)
+            return "Grenze wieder \(record.old). Kein Bolus."
+        case "basalProfile":
+            guard let minutes = record.previousBasalMinutes, let rates = record.previousBasalRates,
+                  minutes.count == rates.count, !minutes.isEmpty
+            else { return "Altes Basalprofil fehlt. Nichts geändert." }
+            let entries = zip(minutes, rates).map { minute, rate in
+                BasalProfileEntry(
+                    start: String(format: "%02d:%02d:00", minute / 60, minute % 60),
+                    minutes: minute,
+                    rate: Decimal(rate)
+                )
+            }
+            guard await writeBasalProfile(entries) else {
+                return "Die Pumpe hat das alte Basalprofil nicht übernommen. Es bleibt das aktuelle."
+            }
+            var next = RheosStore.shared.loadDocument()
+            next.changeLog = markUndone(next.changeLog, id: id, now: now, record: record)
+            RheosStore.shared.saveDocument(next)
+            return "Altes Basalprofil wieder in Trio und an der Pumpe. Kein Bolus."
+        default:
+            return "Diese Änderung lässt sich nicht rückgängig machen."
+        }
+    }
+
+    private func markUndone(_ log: [RheosChangeRecord]?, id: String, now: Date, record: RheosChangeRecord) -> [RheosChangeRecord] {
+        var copy = log ?? []
+        if let index = copy.firstIndex(where: { $0.id == id }) {
+            copy[index].undoneAt = now
+        }
+        return RheosChangeLog.appending(copy, RheosChangeRecord(
+            id: UUID().uuidString,
+            date: now,
+            kind: "undo",
+            what: "Rückgängig: \(record.what)",
+            old: record.new,
+            new: record.old,
+            reason: "Von dir im Protokoll zurückgenommen.",
+            undoable: false
+        ))
+    }
+
+    // MARK: Limits beyond ±30 % (chat proposal, step 4)
+
+    /// Hook for the chat: a limit beyond Rheos' own ±30 % becomes an open proposal the person must
+    /// confirm. Nil when the factor is within ±30 %, which Rheos may use on its own.
+    func proposeLimit(factor: Double, reason: String) -> RheosCapProposal? {
+        guard let proposal = RheosCaps.proposal(factor: factor, reason: reason, now: Date()) else { return nil }
+        var state = RheosStore.shared.loadDocument()
+        var list = state.capProposals ?? []
+        list.removeAll { $0.id == proposal.id }
+        list.append(proposal)
+        if list.count > 50 { list.removeFirst(list.count - 50) }
+        state.capProposals = list
+        RheosStore.shared.saveDocument(state)
+        return proposal
+    }
+
+    func openLimitProposals() -> [RheosCapProposal] {
+        (RheosStore.shared.loadDocument().capProposals ?? []).filter(\.isOpen)
+    }
+
+    /// The person said yes in the chat. Writes only Rheos' own band, never a Trio setting.
+    /// Trio's autosens min/max still bound it.
+    func confirmLimitProposal(id: String) -> String {
+        guard !Self.handyFreiRunning else { return Self.handyFreiRefusal }
+        var state = RheosStore.shared.loadDocument()
+        guard var list = state.capProposals, let index = list.firstIndex(where: { $0.id == id }), list[index].isOpen else {
+            return "Kein offener Vorschlag. Nichts geändert."
+        }
+        let now = Date()
+        let previous = state.bounds
+        let next = RheosCaps.applying(list[index], to: previous)
+        list[index].status = "confirmed"
+        list[index].decidedAt = now
+        state.capProposals = list
+        state.bounds = next
+        state.changeLog = RheosChangeLog.appending(state.changeLog, RheosChangeRecord(
+            id: UUID().uuidString,
+            date: now,
+            kind: "limit",
+            what: "Rheos-Grenze über ±30 %",
+            old: "\(RheosChangeLog.number(previous.capRange.lowerBound))–\(RheosChangeLog.number(previous.capRange.upperBound))",
+            new: "\(RheosChangeLog.number(next.capRange.lowerBound))–\(RheosChangeLog.number(next.capRange.upperBound))",
+            reason: list[index].reason,
+            previousBounds: previous,
+            undoable: true
+        ))
+        RheosStore.shared.saveDocument(state)
+        return "Bestätigt: \(RheosCaps.describe(list[index])). Trios Autosens-Grenzen gelten weiter. Kein Bolus."
+    }
+
+    func rejectLimitProposal(id: String) -> String {
+        var state = RheosStore.shared.loadDocument()
+        guard var list = state.capProposals, let index = list.firstIndex(where: { $0.id == id }), list[index].isOpen else {
+            return "Kein offener Vorschlag."
+        }
+        list[index].status = "rejected"
+        list[index].decidedAt = Date()
+        state.capProposals = list
+        RheosStore.shared.saveDocument(state)
+        return "Abgelehnt. Rheos bleibt bei ±30 %."
+    }
+
+    /// True while the watch runs Handy-frei, or its log has not been imported yet. Rheos then writes
+    /// no Trio setting, override, temp target or basal profile; everything stays as the iPhone had it.
+    static var handyFreiRunning: Bool {
+        HandyFreiGate.phoneLoopPaused || HandyFreiPhone.radioIsHandedOff || HandyFreiPhone.awaitingImport
+    }
+
+    static let handyFreiRefusal = "Handy-frei läuft auf der Uhr. Das iPhone ändert jetzt keine Trio-Einstellung und kein Override. Nichts geändert."
+
+    /// Optional note. It does not deliver insulin.
     /// Scharf already adjusts ISF, carb ratio and basal from data without this.
     /// The watch uses this same method. A suggestion id only removes that row from the watch list.
-    func confirmKind(kind: String, note: String, suggestionID: String? = nil) async -> String {
+    /// `startPreset` is true only for an explicit „Preset starten“ confirmation; otherwise a preset
+    /// kind is only noted.
+    func confirmKind(kind: String, note: String, suggestionID: String? = nil, startPreset: Bool) async -> String {
         switch kind {
         case "uam-meal", "uam-late", "uam-other", "uam-speech":
             return answerUAM(kind: kind, speech: note, suggestionID: suggestionID)
@@ -285,14 +510,20 @@ final class RheosCoordinator {
         default:
             return noted
         }
-        guard RheosModeStore.current == .scharf, let presetName else {
+        guard let presetName else { return noted }
+        guard startPreset else {
+            return noted + "\nNur notiert. Das Preset „\(presetName)“ startet nur mit „Preset starten“."
+        }
+        guard RheosModeStore.current == .scharf else {
             return noted + "\nSchatten. Das Preset wäre gestartet. Nichts geändert."
         }
         let preset = await startSavedPreset(named: presetName)
         return noted + "\n" + preset
     }
 
+    /// Starts a saved preset by name or by meaning („Grippe“ finds „Krank“). Refused while Handy-frei runs.
     func startSavedPreset(named name: String) async -> String {
+        guard !Self.handyFreiRunning else { return Self.handyFreiRefusal }
         guard let manager = resolver.resolve(AdjustmentManager.self) else {
             return "Die Trio-Anpassungen sind nicht erreichbar. Nichts geändert."
         }
@@ -478,6 +709,7 @@ final class RheosCoordinator {
     }
 
     func adoptBasalProposal() async -> String {
+        guard !Self.handyFreiRunning else { return Self.handyFreiRefusal }
         let night = RheosNightReview.check(
             glucose: RheosStore.shared.loadDataset().glucose,
             now: Date(),
@@ -501,6 +733,37 @@ final class RheosCoordinator {
         guard !entries.isEmpty, let storage = resolver.resolve(FileStorage.self) else {
             return "Basalprofil nicht gefunden. Nichts geschrieben."
         }
+        let previous = (storage.retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self) ?? [])
+            .sorted { $0.minutes < $1.minutes }
+        guard await writeBasalProfile(entries) else {
+            return "Die Pumpe hat das Basalprofil nicht übernommen. Die Datei bleibt unverändert."
+        }
+        var state = RheosStore.shared.loadDocument()
+        state.lastProposedBasal = proposal.slots.map(\.proposed)
+        if !previous.isEmpty {
+            let oldRates = previous.map { NSDecimalNumber(decimal: $0.rate).doubleValue }
+            let newRates = entries.map { NSDecimalNumber(decimal: $0.rate).doubleValue }
+            state.changeLog = RheosChangeLog.appending(state.changeLog, RheosChangeRecord(
+                id: UUID().uuidString,
+                date: Date(),
+                kind: "basalProfile",
+                what: "Trio-Basalprofil",
+                old: String(format: "%.2f U/Tag", Self.dailyUnits(minutes: previous.map(\.minutes), rates: oldRates)),
+                new: String(format: "%.2f U/Tag", Self.dailyUnits(minutes: entries.map(\.minutes), rates: newRates)),
+                reason: String(proposal.summary.prefix(400)),
+                previousBasalMinutes: previous.map(\.minutes),
+                previousBasalRates: oldRates,
+                undoable: true
+            ))
+        }
+        RheosStore.shared.saveDocument(state)
+        return "Basalprofil übernommen. Trio kann es als Fallback ohne iPhone nutzen. Rheos gibt keinen Bolus."
+    }
+
+    /// Sends the schedule to the pump first and saves Trio's file only when the pump took it.
+    /// Never while Handy-frei runs: the watch owns the pump link then.
+    private func writeBasalProfile(_ entries: [BasalProfileEntry]) async -> Bool {
+        guard !Self.handyFreiRunning, !entries.isEmpty, let storage = resolver.resolve(FileStorage.self) else { return false }
         if let pump = resolver.resolve(APSManager.self)?.pumpManager {
             let sync = entries.map { RepeatingScheduleValue(startTime: TimeInterval($0.minutes * 60), value: Double($0.rate)) }
             let saved: Bool = await withCheckedContinuation { continuation in
@@ -512,15 +775,22 @@ final class RheosCoordinator {
                     }
                 }
             }
-            guard saved else { return "Die Pumpe hat das Basalprofil nicht übernommen. Die Datei bleibt unverändert." }
-            storage.save(entries, as: OpenAPS.Settings.basalProfile)
-        } else {
-            storage.save(entries, as: OpenAPS.Settings.basalProfile)
+            guard saved else { return false }
         }
-        var state = RheosStore.shared.loadDocument()
-        state.lastProposedBasal = proposal.slots.map(\.proposed)
-        RheosStore.shared.saveDocument(state)
-        return "Basalprofil übernommen. Trio kann es als Fallback ohne iPhone nutzen. Rheos gibt keinen Bolus."
+        storage.save(entries, as: OpenAPS.Settings.basalProfile)
+        return true
+    }
+
+    /// Units per day of a schedule given as start minutes and U/h.
+    private static func dailyUnits(minutes: [Int], rates: [Double]) -> Double {
+        guard !minutes.isEmpty, minutes.count == rates.count else { return 0 }
+        var total = 0.0
+        for index in minutes.indices {
+            let start = minutes[index]
+            let end = index + 1 < minutes.count ? minutes[index + 1] : 24 * 60
+            total += rates[index] * Double(max(0, end - start)) / 60
+        }
+        return total
     }
 
     func learningNarrative() async -> (String, String) {

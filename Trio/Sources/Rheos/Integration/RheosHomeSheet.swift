@@ -512,7 +512,8 @@ struct RheosPromptList: View {
                             let confirmed = await resolver.resolve(RheosCoordinator.self)?.confirmKind(
                                 kind: line.kind,
                                 note: line.note,
-                                suggestionID: line.id
+                                suggestionID: line.id,
+                                startPreset: true
                             )
                             speech = confirmed ?? ""
                         }
@@ -526,7 +527,8 @@ struct RheosPromptList: View {
                         Task {
                             let confirmed = await resolver.resolve(RheosCoordinator.self)?.confirmKind(
                                 kind: kind.rawValue,
-                                note: speech
+                                note: speech,
+                                startPreset: false
                             )
                             speech = confirmed ?? ""
                         }

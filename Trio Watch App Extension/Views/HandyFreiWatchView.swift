@@ -500,6 +500,12 @@ final class HandyFreiSession {
         log.append([
             "date": Date().timeIntervalSince1970, "kind": "override", "name": preset.name,
             "percentage": preset.percentage, "minutes": Int(preset.durationMinutes),
+            // The preset's flags, so the iPhone records the override as it ran (basal, ISF, CR).
+            "indefinite": preset.indefinite, "target": preset.target,
+            "smbIsOff": preset.smbIsOff, "isf": preset.isf, "cr": preset.cr, "isfAndCr": preset.isfAndCr,
+            "advancedSettings": preset.advancedSettings, "smbIsScheduledOff": preset.smbIsScheduledOff,
+            "smbMinutes": preset.smbMinutes, "uamMinutes": preset.uamMinutes,
+            "start": preset.start, "end": preset.end,
             "text": "Override \(preset.name) \(Int(preset.percentage)) %"
         ])
         state.handyFreiStatus = "Override \(preset.name) aktiv."
