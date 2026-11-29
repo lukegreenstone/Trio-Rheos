@@ -53,41 +53,37 @@ final class PluginSource: GlucoseSource {
         cgmProgressHighlight.value = cgmManager?.cgmLifecycleProgress
     }
 
-    /// Function that fetches blood glucose data
-    /// This function combines two data fetching mechanisms (`callBLEFetch` and `fetchIfNeeded`) into a single publisher.
-    /// It returns the first non-empty result from either of the sources within a 5-minute timeout period.
-    /// If no valid data is fetched within the timeout, it returns an empty array.
+    /// Called by the per-minute `FetchGlucoseManager` heartbeat.
+    /// Plugin CGMs deliver readings through `cgmManager(_:hasNew:)`; the value
+    /// passed to the `fetchNewDataIfNeeded` completion was always discarded (and
+    /// the old pipeline filtered out the empty array it produced anyway). So this
+    /// only nudges the manager on `processQueue` and completes at once, instead of
+    /// a `Future` that could stay pending or resolve late from a CGM callback,
+    /// plus a 5-minute `timeout` held per tick.
     ///
-    /// - Parameter timer: An optional `DispatchTimer` (not used in the function but can be used to trigger fetch logic).
-    /// - Returns: An `AnyPublisher` that emits an array of `BloodGlucose` values or an empty array if an error occurs or the timeout is reached.
+    /// - Parameter timer: Unused.
+    /// - Returns: A publisher that completes immediately without emitting.
     func fetch(_: DispatchTimer?) -> AnyPublisher<[BloodGlucose], Never> {
-        fetchIfNeeded()
-            .filter { !$0.isEmpty }
-            .first()
-            .timeout(60 * 5, scheduler: processQueue, options: nil, customError: nil)
-            .replaceError(with: [])
-            .eraseToAnyPublisher()
+        triggerCGMFetch()
+        return Empty(completeImmediately: true).eraseToAnyPublisher()
     }
 
     func fetchIfNeeded() -> AnyPublisher<[BloodGlucose], Never> {
-        Future<[BloodGlucose], Error> { [weak self] promise in
-            guard let self = self else { return }
-            self.processQueue.async {
-                guard let cgmManager = self.cgmManager else { return }
-                cgmManager.fetchNewDataIfNeeded { _ in
-                    // Ignore values returned from fetchNewDataIfNeeded since
-                    // these come from share client and cause a race condition
-                    // that causes the promise to complete before a CGM value
-                    // has a chance to return. From looking at the code this should
-                    // only impact G6 since that is the only CGM manager that will
-                    // return data and only if share credentials are set
-                    promise(.success([]))
-                }
+        triggerCGMFetch()
+        return Empty(completeImmediately: true).eraseToAnyPublisher()
+    }
+
+    /// Asks the CGM manager for new data on `processQueue`. Results arrive via
+    /// the delegate (`cgmManager(_:hasNew:)`), not through this call.
+    private func triggerCGMFetch() {
+        processQueue.async { [weak self] in
+            guard let cgmManager = self?.cgmManager else { return }
+            cgmManager.fetchNewDataIfNeeded { _ in
+                // Ignore values returned from fetchNewDataIfNeeded: they come from
+                // the share client and race the real CGM value delivered through
+                // the delegate (only G6 with share credentials returns data here).
             }
         }
-        .replaceError(with: [])
-        .replaceEmpty(with: [])
-        .eraseToAnyPublisher()
     }
 
     deinit {
