@@ -19,6 +19,7 @@ final class RheosCoordinator {
     private var careReport: RheosCareReport?
     private var chatSuggestions: [RheosChatSuggestion] = []
     private var watchChatReply = ""
+    private var illness: RheosIllness.Warning?
     private var latestActivity: RheosActivitySnapshot?
 
     init(resolver: Resolver) {
@@ -191,6 +192,8 @@ final class RheosCoordinator {
             now: now
         )
         store.saveDecision(decision)
+        // Illness early warning: a flag and a question for the chat and the watch. No dosing effect.
+        storeIllness(RheosIllness.check(dataset: dataset, scheduledBasal: scheduledBasalByHour(), now: now, calendar: .current))
         // Rheos Pilot replays the stored loops in shadow. It reads, scores and stores a report only.
         RheosPilot.save(RheosPilot.evaluate(
             dataset: dataset,
@@ -758,11 +761,27 @@ final class RheosCoordinator {
         let night = RheosNightReview.check(glucose: stored.dataset.glucose, now: Date(), calendar: .current)
         let prompts = RheosPromptLines.lines(openUAM: stored.openUAM, sport: sport, night: night)
         let rest = RheosWatchCatalog.lines(care: careReport, chat: chatSuggestions)
+        let today = stored.dataset.wearableDays.first { Calendar.current.isDateInToday($0.day) }
         return RheosWatchSnapshot(
             mode: RheosModeStore.current.rawValue,
             suggestions: Array((prompts + rest).prefix(8)),
-            chatReply: watchChatReply
+            chatReply: watchChatReply,
+            recovery: RheosWatchRecovery.make(day: today, illness: illness)
         )
+    }
+
+    /// Today's illness early warning for the chat. A question only: it never doses, and it never
+    /// starts the „Krank“ override by itself.
+    func illnessWarning() -> RheosIllness.Warning? {
+        lock.lock()
+        defer { lock.unlock() }
+        return illness
+    }
+
+    private func storeIllness(_ warning: RheosIllness.Warning?) {
+        lock.lock()
+        defer { lock.unlock() }
+        illness = warning
     }
 
     func replaceCare(_ care: RheosCareReport) {

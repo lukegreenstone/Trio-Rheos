@@ -176,13 +176,21 @@ A refresh runs at most every 25 minutes unless the mode changes or the settings 
 `RheosRecovery` scores each morning 0–100 from the night before, the way recovery apps such as Bevel do, against the person's own last 60 nights (median and MAD, read from 90 days of Apple Health; nights are cached and the full history is read at most once a day). 50 is this person's usual morning.
 
 - Night: the main sleep from one source (the one with the most sleep that night, stages preferred), overlapping samples merged, assigned to the wake-up day; naps under 3 hours are not a night.
-- HRV 40 %: RMSSD from the watch's beat-to-beat series inside the sleep window (artefacts over 25 % dropped), else Apple's SDNN inside the window, on a log scale.
-- Sleeping heart rate 25 %: the mean inside the sleep window, not Apple's all-day resting heart rate.
-- Sleep score 20 %: duration against the person's own need (their median night, kept within 7–9 hours), deep and REM share, efficiency, and timing against their usual midpoint.
+- HRV 35 %: RMSSD from the watch's beat-to-beat series inside the sleep window (artefacts over 25 % dropped), else Apple's SDNN inside the window, on a log scale.
+- Sleeping heart rate 20 %: the mean inside the sleep window, not Apple's all-day resting heart rate.
+- Sleep score 20 %: duration against the person's own need (their median night, kept within 7–9 hours) 40 %, deep and REM share 20 %, efficiency (against time in bed when an app wrote inBed) 10 %, awake time after falling asleep 10 %, continuity (awakenings of 3+ minutes, 15+ minutes count more) 10 %, timing against their usual midpoint 10 %.
+- Heart rate course 10 %: from heart rate in 5-minute buckets (smoothed over ±10 minutes) on the iPhone, the dip from the hour before sleep (or the first 30 minutes of sleep) to the night's low, and the hours from falling asleep to that low. A deeper dip and an earlier low than the person's own usual are better. Only these numbers are stored, not the samples.
 - Breathing rate and wrist temperature 5 % each, only when raised; blood oxygen 5 %, only when low.
+- Missing parts leave the others' shares. The weights are Rheos's own; recovery apps do not publish theirs.
 - Without HRV or sleeping heart rate from the night, the day falls back to the daily averages.
 
-How recovery moves insulin need is learned, not assumed: the insulin the loop delivered on its own that day against the median of the 14 days before, with at least 21 days, a correlation of at least 0.25 and the same direction in both halves, and only after the user accepted "Erholungsindex". It then enters as a same-day context inside the context cap, at most ±8 % per 15 points. A locked iPhone that reads nothing from Health keeps the stored days instead of clearing them.
+How recovery moves insulin need is learned, not assumed: the insulin the loop delivered on its own that day against the median of the 14 days before, with at least 21 days, a correlation of at least 0.25 and the same direction in both halves, and only after the user accepted "Erholungsindex". It then enters as a same-day context inside the context cap, at most ±8 % per 15 points. A locked iPhone that reads nothing from Health keeps the stored days instead of clearing them. If Health becomes unreadable during the night read (protected data locked, or a query reports the database inaccessible), the nights measured from then on are not stored, no cached night is dropped and the daily full read is not stamped, so the next refresh measures them again. Nights cached by the older measurement are measured once more at the next full read.
+
+The watch gets only today's recovery score, sleep score, the illness flag and one short line. No Health samples or baselines go over WatchConnectivity.
+
+### Illness early warning
+
+`RheosIllness` combines, against the person's own baseline: sleeping heart rate up (≥ 1.5 robust SD and ≥ 3/min), HRV down (≤ −1.5 SD), breathing rate up, wrist temperature up (≥ 0.3 °C), sleep score 12+ points under the usual, the loop's own insulin of the last complete day 20 % over the 14-day median, and glucose of the last 12 hours 25 mg/dL over what is usual for those hours. It flags only with a heart, breathing or temperature sign plus two more signals, or two of those three together. The flag is a question for the chat and the watch ("Mögliche Krankheit – Override 'Krank' vorschlagen?"). It has no dosing effect, never starts an override and never changes a Trio setting.
 
 ## Rheos Pilot
 

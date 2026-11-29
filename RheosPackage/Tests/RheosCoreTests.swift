@@ -1679,6 +1679,106 @@ final class RheosCoreTests: XCTestCase {
         XCTAssertGreaterThan(today?.recoveryScore ?? 0, 65)
     }
 
+    func testHeartRateCourseFindsTheDipAndTheEarlyLowAndIgnoresOneArtefact() {
+        let sleepStart = date(day: 21, hour: 23)
+        let sleepEnd = date(day: 22, hour: 7)
+        var buckets: [(date: Date, bpm: Double)] = []
+        var when = date(day: 21, hour: 22)
+        while when < sleepEnd {
+            let hours = when.timeIntervalSince(sleepStart) / 3600
+            let bpm: Double
+            if hours < 0 {
+                bpm = 70
+            } else if hours < 2 {
+                bpm = 64 - 7 * hours
+            } else {
+                bpm = 50 + 8 * (hours - 2) / 6
+            }
+            // One bad reading in the middle of the night is not the low.
+            buckets.append((date: when, bpm: abs(hours - 5) < 0.01 ? 35 : bpm))
+            when = when.addingTimeInterval(5 * 60)
+        }
+        let course = RheosRecovery.heartRateCourse(buckets, sleepStart: sleepStart, sleepEnd: sleepEnd)
+        XCTAssertEqual(course?.hoursToMinimum ?? 0, 2, accuracy: 0.2)
+        XCTAssertEqual(course?.minimum ?? 0, 50.2, accuracy: 0.5)
+        XCTAssertEqual(course?.dip ?? 0, 28.3, accuracy: 1)
+        XCTAssertNil(RheosRecovery.heartRateCourse(Array(buckets.prefix(20)), sleepStart: sleepStart, sleepEnd: sleepEnd))
+    }
+
+    func testSleepNightsCountAwakeningsAndTimeInBed() {
+        let watch = "com.apple.health.watch"
+        let phone = "com.apple.health.phone"
+        let samples: [RheosSleepNights.Sample] = [
+            .init(start: date(day: 20, hour: 23), end: date(day: 21, hour: 1), stage: "core", source: watch),
+            .init(start: date(day: 21, hour: 1), end: date(day: 21, hour: 1, minute: 5), stage: "awake", source: watch),
+            .init(start: date(day: 21, hour: 1, minute: 5), end: date(day: 21, hour: 3), stage: "core", source: watch),
+            .init(start: date(day: 21, hour: 3, minute: 20), end: date(day: 21, hour: 7), stage: "core", source: watch),
+            .init(start: date(day: 20, hour: 22, minute: 30), end: date(day: 21, hour: 7, minute: 15), stage: "inBed", source: phone)
+        ]
+        let window = RheosSleepNights.windows(samples, calendar: calendar).first
+        XCTAssertEqual(window?.awakenings, 2)
+        XCTAssertEqual(window?.longAwakenings, 1)
+        XCTAssertEqual(window?.timeInBedHours ?? 0, 8.75, accuracy: 0.01)
+
+        func night(awakenings: Int, long: Int) -> RheosNight {
+            var night = RheosNight(day: date(day: 21, hour: 0), start: date(day: 20, hour: 23), end: date(day: 21, hour: 7), asleepHours: 7.6)
+            night.awakenings = awakenings
+            night.longAwakenings = long
+            return night
+        }
+        let calm = RheosRecovery.sleepScore(night(awakenings: 1, long: 0), history: [], calendar: calendar) ?? 0
+        let broken = RheosRecovery.sleepScore(night(awakenings: 10, long: 3), history: [], calendar: calendar) ?? 100
+        XCTAssertGreaterThan(calm, broken + 5)
+    }
+
+    func testIllnessWarningNeedsSeveralSignalsAndNeverDoses() {
+        func night(_ day: Int, heart: Double, breathing: Double, temperature: Double) -> RheosNight {
+            RheosNight(
+                day: date(day: day, hour: 0),
+                start: date(day: day - 1, hour: 23),
+                end: date(day: day, hour: 7),
+                asleepHours: 7.5,
+                hrvRMSSD: day.isMultiple(of: 2) ? 38 : 42,
+                sleepingHeartRate: heart,
+                respiratoryRate: breathing,
+                wristTemperature: temperature
+            )
+        }
+        let history = (2 ... 21).map {
+            night($0, heart: $0.isMultiple(of: 2) ? 54 : 56, breathing: $0.isMultiple(of: 2) ? 14 : 14.2, temperature: $0.isMultiple(of: 2) ? 0 : 0.1)
+        }
+        let sick = RheosIllness.nightSignals(night(22, heart: 62, breathing: 16, temperature: 0.7), history: history, calendar: calendar)
+        XCTAssertEqual(Set(sick.map(\.kind)), ["heart", "breathing", "temperature"])
+        XCTAssertTrue(RheosIllness.nightSignals(night(22, heart: 55, breathing: 14.1, temperature: 0.05), history: history, calendar: calendar).isEmpty)
+
+        let basal = Array(repeating: 1.0, count: 24)
+        let now = date(day: 22, hour: 8)
+        let flagged = RheosIllness.check(
+            dataset: RheosDataset(wearableDays: [RheosWearableDay(day: date(day: 22, hour: 0), illnessSignals: sick)]),
+            scheduledBasal: basal,
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(flagged?.flagged, true)
+        XCTAssertEqual(flagged?.message, "Mögliche Krankheit – Override 'Krank' vorschlagen?")
+
+        let restless = RheosIllness.check(
+            dataset: RheosDataset(wearableDays: [RheosWearableDay(day: date(day: 22, hour: 0), illnessSignals: [RheosIllnessSignal(kind: "hrv", text: "HRV 20 ms")])]),
+            scheduledBasal: basal,
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(restless?.flagged, false)
+        XCTAssertEqual(restless?.message, "")
+
+        // The watch gets only the scores, the flag and one line.
+        let watch = RheosWatchRecovery.make(day: RheosWearableDay(day: date(day: 22, hour: 0), recoveryScore: 31.6, sleepScore: 70), illness: flagged)
+        XCTAssertEqual(watch?.score, 32)
+        XCTAssertEqual(watch?.illness, true)
+        XCTAssertEqual(watch?.line, RheosIllness.message)
+        XCTAssertEqual(Set(watch?.payload.keys.map { $0 } ?? []), ["score", "sleep", "illness", "line"])
+    }
+
     func testPilotNeverDosesUnderEighty() {
         let inputs = RheosPilot.Inputs(glucose: 95, deltaPer5: -6, iob: 1.5, cob: 0, isf: 50, carbRatio: 10, target: 100, basal: 0.8)
         let decision = RheosPilot.decide(inputs)

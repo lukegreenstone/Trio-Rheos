@@ -253,6 +253,15 @@ struct RheosWearableDay: Codable, Equatable, Identifiable {
     var sleepScore: Double? = nil
     /// What moved the recovery score, against this person's own nights. For the sheet and the chat.
     var recoveryNote: String? = nil
+    /// Night signals that can point to an illness, against the person's own nights (`RheosIllness`).
+    var illnessSignals: [RheosIllnessSignal]? = nil
+}
+
+/// One sign of a possible illness against the person's own baseline. `kind` is "heart", "hrv",
+/// "breathing", "temperature", "sleep", "insulin" or "glucose".
+struct RheosIllnessSignal: Codable, Equatable {
+    var kind: String
+    var text: String
 }
 
 /// One night's main sleep, assigned to the day the person woke up, with what Apple Health measured
@@ -277,6 +286,24 @@ struct RheosNight: Codable, Equatable {
     var wristTemperature: Double? = nil
     /// Percent.
     var oxygenSaturation: Double? = nil
+    /// Hours the person lay in bed around this sleep (inBed samples of any source, joined with the
+    /// sleep window). Nil when no app wrote inBed.
+    var timeInBedHours: Double? = nil
+    /// Times awake for at least 3 minutes between falling asleep and waking up.
+    var awakenings: Int? = nil
+    /// Of those, the ones that lasted at least 15 minutes.
+    var longAwakenings: Int? = nil
+    /// Percent the heart rate fell from the hour before sleep (or the first 30 minutes of sleep)
+    /// to the night's lowest 15-minute heart rate.
+    var heartRateDip: Double? = nil
+    /// Hours from falling asleep to the night's lowest 15-minute heart rate. Earlier is better.
+    var hoursToHeartRateMinimum: Double? = nil
+    /// Lowest 15-minute heart rate of the night.
+    var minimumHeartRate: Double? = nil
+    /// Which measurement this night was made with. Older cached nights have none and are measured again.
+    var version: Int? = nil
+
+    static let currentVersion = 2
 }
 
 struct RheosWorkout: Codable, Equatable, Identifiable {

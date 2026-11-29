@@ -1,5 +1,6 @@
 import Foundation
 import HealthKit
+import UIKit
 
 /// Read-only HealthKit queries for wearable context.
 ///
@@ -436,11 +437,15 @@ extension RheosHealthReader {
         let week = calendar.date(byAdding: .day, value: -7, to: today) ?? today
         let full = byDay.isEmpty || now.timeIntervalSince1970 - defaults.double(forKey: nightFullReadKey) > 24 * 3600
         let readFrom = full ? earliest.addingTimeInterval(-86400) : today.addingTimeInterval(-5 * 86400)
-        let samples = await sleepSamples(store: store, start: readFrom, end: now)
+        let probe = HealthReadProbe()
+        let samples = await sleepSamples(store: store, start: readFrom, end: now, probe: probe)
         // A locked iPhone reads nothing from Health; the cache stays as it is.
-        guard !samples.isEmpty else { return byDay.values.sorted { $0.day < $1.day } }
+        guard !samples.isEmpty, !probe.wasLocked else { return byDay.values.sorted { $0.day < $1.day } }
         var measured = 0
         var current: Set<Date> = []
+        // Set when Health became unreadable mid-run (iPhone locked). Nothing measured from then on is
+        // stored, no night is dropped, and the full read is not stamped, so the next refresh resumes.
+        var interrupted = false
         let windows = RheosSleepNights.windows(samples, calendar: calendar)
             .filter { $0.day >= (full ? earliest : fresh) }
         // Newest first, so a first run that is cut short already has the nights that matter.
@@ -450,23 +455,47 @@ extension RheosHealthReader {
                abs(old.start.timeIntervalSince(window.start)) < 120,
                abs(old.end.timeIntervalSince(window.end)) < 120,
                window.day < fresh,
+               (old.version ?? 0) >= RheosNight.currentVersion,
                old.sleepingHeartRate != nil || old.hrvSDNN != nil || window.day < week {
                 continue
             }
-            byDay[window.day] = await measure(window, store: store)
+            guard await healthDataReadable() else {
+                interrupted = true
+                break
+            }
+            let night = await measure(window, store: store, probe: probe)
+            if probe.wasLocked {
+                interrupted = true
+                break
+            }
+            if !night.hasVitals {
+                // Empty because the phone locked during the queries, not because nothing was recorded.
+                let readable = await healthDataReadable()
+                if !readable {
+                    interrupted = true
+                    break
+                }
+            }
+            byDay[window.day] = night
             measured += 1
             if measured.isMultiple(of: 15) { saveNights(Array(byDay.values), defaults: defaults) }
         }
         // A full read also drops nights that are no longer in Health; a short read keeps the older ones.
+        let complete = full && !interrupted
         let result = byDay.values
-            .filter { !full || current.contains($0.day) }
+            .filter { !complete || current.contains($0.day) }
             .sorted { $0.day < $1.day }
         saveNights(result, defaults: defaults)
-        if full { defaults.set(now.timeIntervalSince1970, forKey: nightFullReadKey) }
+        if complete { defaults.set(now.timeIntervalSince1970, forKey: nightFullReadKey) }
         return result
     }
 
-    private static func measure(_ window: RheosSleepNights.Window, store: HKHealthStore) async -> RheosNight {
+    /// False while the iPhone is locked with data protection on; HealthKit cannot be read then.
+    private static func healthDataReadable() async -> Bool {
+        await MainActor.run { UIApplication.shared.isProtectedDataAvailable }
+    }
+
+    private static func measure(_ window: RheosSleepNights.Window, store: HKHealthStore, probe: HealthReadProbe) async -> RheosNight {
         var night = RheosNight(
             day: window.day,
             start: window.start,
@@ -476,20 +505,32 @@ extension RheosHealthReader {
             remHours: window.remHours,
             awakeHours: window.awakeHours
         )
+        night.timeInBedHours = window.timeInBedHours
+        night.awakenings = window.awakenings
+        night.longAwakenings = window.longAwakenings
+        night.version = RheosNight.currentVersion
         let perMinute = HKUnit.count().unitDivided(by: .minute())
-        night.sleepingHeartRate = await average(store, .heartRate, perMinute, window.start, window.end)
-        night.hrvSDNN = await average(store, .heartRateVariabilitySDNN, HKUnit.secondUnit(with: .milli), window.start, window.end)
-        night.respiratoryRate = await average(store, .respiratoryRate, perMinute, window.start, window.end)
-        night.oxygenSaturation = await average(store, .oxygenSaturation, .percent(), window.start, window.end).map { $0 * 100 }
+        night.sleepingHeartRate = await average(store, .heartRate, perMinute, window.start, window.end, probe)
+        night.hrvSDNN = await average(store, .heartRateVariabilitySDNN, HKUnit.secondUnit(with: .milli), window.start, window.end, probe)
+        night.respiratoryRate = await average(store, .respiratoryRate, perMinute, window.start, window.end, probe)
+        night.oxygenSaturation = await average(store, .oxygenSaturation, .percent(), window.start, window.end, probe).map { $0 * 100 }
         // The watch stores one wrist temperature per night, dated around the sleep.
         night.wristTemperature = await average(
             store,
             .appleSleepingWristTemperature,
             .degreeCelsius(),
             window.start.addingTimeInterval(-2 * 3600),
-            window.end.addingTimeInterval(2 * 3600)
+            window.end.addingTimeInterval(2 * 3600),
+            probe
         )
-        night.hrvRMSSD = await rmssd(store: store, start: window.start, end: window.end)
+        night.hrvRMSSD = await rmssd(store: store, start: window.start, end: window.end, probe: probe)
+        // Heart rate course in 5-minute buckets from an hour before sleep. Only the results are kept.
+        let buckets = await heartRateBuckets(store: store, start: window.start.addingTimeInterval(-3600), end: window.end, probe: probe)
+        if let course = RheosRecovery.heartRateCourse(buckets, sleepStart: window.start, sleepEnd: window.end) {
+            night.heartRateDip = course.dip
+            night.hoursToHeartRateMinimum = course.hoursToMinimum
+            night.minimumHeartRate = course.minimum
+        }
         return night
     }
 
@@ -498,7 +539,8 @@ extension RheosHealthReader {
         _ identifier: HKQuantityTypeIdentifier,
         _ unit: HKUnit,
         _ start: Date,
-        _ end: Date
+        _ end: Date,
+        _ probe: HealthReadProbe
     ) async -> Double? {
         guard let type = HKQuantityType.quantityType(forIdentifier: identifier) else { return nil }
         return await withCheckedContinuation { continuation in
@@ -507,14 +549,46 @@ extension RheosHealthReader {
                 quantityType: type,
                 quantitySamplePredicate: HKQuery.predicateForSamples(withStart: start, end: end, options: []),
                 options: .discreteAverage
-            ) { _, statistics, _ in
+            ) { _, statistics, error in
+                probe.note(error)
                 resumed.resume(continuation, returning: statistics?.averageQuantity()?.doubleValue(for: unit))
             }
             store.execute(query)
         }
     }
 
-    private static func rmssd(store: HKHealthStore, start: Date, end: Date) async -> Double? {
+    private static func heartRateBuckets(
+        store: HKHealthStore,
+        start: Date,
+        end: Date,
+        probe: HealthReadProbe
+    ) async -> [(date: Date, bpm: Double)] {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .heartRate), end > start else { return [] }
+        let unit = HKUnit.count().unitDivided(by: .minute())
+        return await withCheckedContinuation { continuation in
+            let resumed = ResumeOnce()
+            let query = HKStatisticsCollectionQuery(
+                quantityType: type,
+                quantitySamplePredicate: HKQuery.predicateForSamples(withStart: start, end: end, options: []),
+                options: .discreteAverage,
+                anchorDate: start,
+                intervalComponents: DateComponents(minute: 5)
+            )
+            query.initialResultsHandler = { _, collection, error in
+                probe.note(error)
+                var buckets: [(date: Date, bpm: Double)] = []
+                collection?.enumerateStatistics(from: start, to: end) { statistics, _ in
+                    if let value = statistics.averageQuantity()?.doubleValue(for: unit) {
+                        buckets.append((date: statistics.startDate, bpm: value))
+                    }
+                }
+                resumed.resume(continuation, returning: buckets)
+            }
+            store.execute(query)
+        }
+    }
+
+    private static func rmssd(store: HKHealthStore, start: Date, end: Date, probe: HealthReadProbe) async -> Double? {
         let series: [HKHeartbeatSeriesSample] = await withCheckedContinuation { continuation in
             let resumed = ResumeOnce()
             let query = HKSampleQuery(
@@ -522,7 +596,8 @@ extension RheosHealthReader {
                 predicate: HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
                 limit: seriesPerNight,
                 sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
-            ) { _, samples, _ in
+            ) { _, samples, error in
+                probe.note(error)
                 resumed.resume(continuation, returning: (samples as? [HKHeartbeatSeriesSample]) ?? [])
             }
             store.execute(query)
@@ -551,7 +626,12 @@ extension RheosHealthReader {
         }
     }
 
-    private static func sleepSamples(store: HKHealthStore, start: Date, end: Date) async -> [RheosSleepNights.Sample] {
+    private static func sleepSamples(
+        store: HKHealthStore,
+        start: Date,
+        end: Date,
+        probe: HealthReadProbe
+    ) async -> [RheosSleepNights.Sample] {
         guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return [] }
         return await withCheckedContinuation { continuation in
             let resumed = ResumeOnce()
@@ -560,7 +640,8 @@ extension RheosHealthReader {
                 predicate: HKQuery.predicateForSamples(withStart: start, end: end, options: []),
                 limit: HKObjectQueryNoLimit,
                 sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
-            ) { _, samples, _ in
+            ) { _, samples, error in
+                probe.note(error)
                 let result = (samples as? [HKCategorySample])?.map { sample in
                     RheosSleepNights.Sample(
                         start: sample.startDate,
@@ -586,6 +667,34 @@ extension RheosHealthReader {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .secondsSince1970
         if let data = try? encoder.encode(nights.sorted { $0.day < $1.day }) { defaults.set(data, forKey: nightCacheKey) }
+    }
+}
+
+/// Remembers whether any HealthKit query of a night read failed because protected data was locked.
+private final class HealthReadProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var locked = false
+
+    func note(_ error: Error?) {
+        guard let error else { return }
+        let nsError = error as NSError
+        guard nsError.domain == HKErrorDomain, nsError.code == HKError.Code.errorDatabaseInaccessible.rawValue else { return }
+        lock.lock()
+        locked = true
+        lock.unlock()
+    }
+
+    var wasLocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return locked
+    }
+}
+
+private extension RheosNight {
+    var hasVitals: Bool {
+        sleepingHeartRate != nil || hrvSDNN != nil || hrvRMSSD != nil || respiratoryRate != nil
+            || oxygenSaturation != nil || wristTemperature != nil
     }
 }
 

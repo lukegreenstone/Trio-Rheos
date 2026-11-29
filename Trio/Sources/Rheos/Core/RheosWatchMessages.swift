@@ -13,6 +13,37 @@ struct RheosWatchSnapshot: Equatable {
     var mode: String
     var suggestions: [RheosWatchSuggestionLine]
     var chatReply: String
+    var recovery: RheosWatchRecovery? = nil
+}
+
+/// Today's recovery for the watch. Only the scores and one short line; the phone computes them,
+/// and no Health samples or baselines go over WatchConnectivity.
+struct RheosWatchRecovery: Equatable {
+    var score: Int?
+    var sleepScore: Int?
+    /// Several signals point to a possible illness (`RheosIllness`). Shown as a question only.
+    var illness: Bool
+    var line: String
+
+    static func make(day: RheosWearableDay?, illness: RheosIllness.Warning?) -> RheosWatchRecovery? {
+        let score = day?.recoveryScore.map { Int($0.rounded()) }
+        let sleep = day?.sleepScore.map { Int($0.rounded()) }
+        let flagged = illness?.flagged == true
+        guard score != nil || sleep != nil || flagged else { return nil }
+        var parts: [String] = []
+        if let score { parts.append("Erholung \(score)/100") }
+        if let sleep { parts.append("Schlaf \(sleep)") }
+        let line = flagged ? RheosIllness.message : parts.joined(separator: " · ")
+        return RheosWatchRecovery(score: score, sleepScore: sleep, illness: flagged, line: String(line.prefix(120)))
+    }
+
+    /// Plist-safe dictionary for `WatchMessageKeys.rheosRecovery`.
+    var payload: [String: Any] {
+        var result: [String: Any] = ["illness": illness, "line": line]
+        if let score { result["score"] = score }
+        if let sleepScore { result["sleep"] = sleepScore }
+        return result
+    }
 }
 
 enum RheosWatchCatalog {

@@ -156,7 +156,7 @@ enum RheosContextInference {
         return RheosInferredContext(
             id: "recovery",
             title: "Erholung \(Int(score.rounded()))/100",
-            summary: "Aus HRV, Ruhepuls und Schlaf gegen deine eigenen 30 Tage. Gelernt aus \(effect.days) Tagen: heute \(change > 0 ? "+" : "")\(change) % Insulinbedarf.",
+            summary: "Aus HRV, Schlafpuls, Pulsverlauf und Schlaf gegen deine eigenen 60 Nächte. Gelernt aus \(effect.days) Tagen: heute \(change > 0 ? "+" : "")\(change) % Insulinbedarf.",
             insulinNeed: need,
             from: today,
             until: calendar.date(byAdding: .day, value: 1, to: today) ?? now.addingTimeInterval(12 * 3600)
@@ -248,8 +248,9 @@ enum RheosContextInference {
 }
 
 /// Daily recovery the way recovery apps score a night, from the person's own baselines: HRV above
-/// the usual raises it, resting heart rate above the usual lowers it, sleep shorter than usual lowers
-/// it. Each day is compared with the 30 days before it. 50 is an ordinary day.
+/// the usual raises it, sleeping heart rate above the usual lowers it, a worse sleep or a smaller and
+/// later heart rate dip lowers it. Each night is compared with the 60 nights before it (days without
+/// a measured night fall back to the 30 days before). 50 is an ordinary day.
 ///
 /// How recovery moves insulin need is not assumed. It is learned from the person's own days: the
 /// insulin the loop delivered on its own that day, against the median of the 14 days before. The
@@ -295,6 +296,8 @@ enum RheosRecovery {
         }
         let earliest = rows.keys.min()
         let sortedNights = nights.sorted { $0.day < $1.day }
+        // Illness signals are only needed for the last few mornings.
+        let illnessFrom = sortedNights.last.map { $0.day.addingTimeInterval(-3 * 86400) } ?? .distantFuture
         var fromNights: Set<Date> = []
         for (index, night) in sortedNights.enumerated() {
             let key = calendar.startOfDay(for: night.day)
@@ -303,6 +306,10 @@ enum RheosRecovery {
             // One sleep source, no double counting, assigned to the wake-up day.
             row.sleepHours = night.asleepHours
             let history = Array(sortedNights[max(0, index - baselineNights) ..< index])
+            if night.day >= illnessFrom {
+                let signals = RheosIllness.nightSignals(night, history: history, calendar: calendar)
+                row.illnessSignals = signals.isEmpty ? nil : signals
+            }
             if let result = score(night, history: history, calendar: calendar) {
                 row.recoveryScore = result.score
                 row.sleepScore = result.sleepScore
@@ -324,9 +331,12 @@ enum RheosRecovery {
     }
 
     /// Recovery for the morning after `night`, against the person's own nights before it.
-    /// HRV 40 %, sleeping heart rate 25 %, sleep score 20 %, breathing rate, wrist temperature and
+    /// HRV 35 %, sleeping heart rate 20 %, sleep score 20 %, heart rate course during sleep 10 %
+    /// (how far it fell and how early it reached its low), breathing rate, wrist temperature and
     /// blood oxygen 5 % each. Breathing and temperature only lower it when raised, blood oxygen only
-    /// when low. HRV or sleeping heart rate has to be there. 50 is this person's usual morning.
+    /// when low. Parts that are missing leave the others' shares. HRV or sleeping heart rate has to
+    /// be there. 50 is this person's usual morning. These weights are Rheos's own; recovery apps do
+    /// not publish theirs.
     static func score(
         _ night: RheosNight,
         history: [RheosNight],
@@ -334,25 +344,39 @@ enum RheosRecovery {
     ) -> (score: Double, sleepScore: Double?, note: String)? {
         var parts: [(z: Double, weight: Double)] = []
         var notes: [String] = []
-        if let rmssd = night.hrvRMSSD, rmssd > 0,
-           let z = robustZ(log(rmssd), history.compactMap(\.hrvRMSSD).filter { $0 > 0 }.map { log($0) }, floor: 0.05) {
-            parts.append((z, 0.40))
-            notes.append(describe("HRV (RMSSD)", rmssd, history.compactMap(\.hrvRMSSD), "%.0f", " ms"))
-        } else if let sdnn = night.hrvSDNN, sdnn > 0,
-                  let z = robustZ(log(sdnn), history.compactMap(\.hrvSDNN).filter { $0 > 0 }.map { log($0) }, floor: 0.05) {
-            parts.append((z, 0.40))
-            notes.append(describe("HRV (SDNN)", sdnn, history.compactMap(\.hrvSDNN), "%.0f", " ms"))
+        if let variability = Self.hrv(night, history: history) {
+            parts.append((variability.z, 0.35))
+            notes.append(describe(variability.name, variability.value, variability.history, "%.0f", " ms"))
         }
         if let heart = night.sleepingHeartRate,
            let z = robustZ(heart, history.compactMap(\.sleepingHeartRate), floor: 1) {
-            parts.append((-z, 0.25))
+            parts.append((-z, 0.20))
             notes.append(describe("Schlafpuls", heart, history.compactMap(\.sleepingHeartRate), "%.0f", ""))
         }
         guard !parts.isEmpty else { return nil }
         let sleep = sleepScore(night, history: history, calendar: calendar)
         if let sleep {
             parts.append((min(3, max(-3, (sleep - 75) / 12)), 0.20))
-            notes.append(String(format: "Schlaf %.1f h, Score %.0f", night.asleepHours, sleep))
+            var text = String(format: "Schlaf %.1f h, Score %.0f", night.asleepHours, sleep)
+            if let awakenings = night.awakenings {
+                text += ", \(awakenings)× wach" + String(format: ", %.0f min wach", awakeMinutes(night))
+            }
+            notes.append(text)
+        }
+        // Heart rate course: a deeper dip and an earlier low than usual are better.
+        var course: [Double] = []
+        if let dip = night.heartRateDip,
+           let z = robustZ(dip, history.compactMap(\.heartRateDip), floor: 1.5) {
+            course.append(z)
+            notes.append(describe("Pulsabfall", dip, history.compactMap(\.heartRateDip), "%.0f", " %"))
+        }
+        if let hours = night.hoursToHeartRateMinimum,
+           let z = robustZ(hours, history.compactMap(\.hoursToHeartRateMinimum), floor: 0.5) {
+            course.append(-z)
+            notes.append(describe("Pulstief nach", hours, history.compactMap(\.hoursToHeartRateMinimum), "%.1f", " h"))
+        }
+        if !course.isEmpty {
+            parts.append((course.reduce(0, +) / Double(course.count), 0.10))
         }
         if let breathing = night.respiratoryRate,
            let z = robustZ(breathing, history.compactMap(\.respiratoryRate), floor: 0.3) {
@@ -378,15 +402,28 @@ enum RheosRecovery {
     }
 
     /// 0–100: duration against the person's own need (their median night, kept within 7–9 hours)
-    /// 50 %, deep and REM share 20 %, efficiency 15 %, timing against their usual midpoint 15 %.
+    /// 40 %, deep and REM share 20 %, efficiency 10 % (asleep against time in bed when an app wrote
+    /// it, else against the sleep window), awake time after falling asleep 10 %, continuity 10 %
+    /// (awakenings of at least 3 minutes, long ones of 15 minutes count more), timing against the
+    /// usual midpoint 10 %. Parts that are missing leave the others' shares.
     static func sleepScore(_ night: RheosNight, history: [RheosNight], calendar: Calendar) -> Double? {
         guard night.asleepHours > 0 else { return nil }
         let need = min(9, max(7, RheosStats.median(history.map(\.asleepHours).filter { $0 >= 3 }) ?? 8))
-        var parts: [(value: Double, weight: Double)] = [(min(1, night.asleepHours / need), 0.50)]
+        var parts: [(value: Double, weight: Double)] = [(min(1, night.asleepHours / need), 0.40)]
         let span = night.end.timeIntervalSince(night.start) / 3600
+        let bed = max(night.timeInBedHours ?? span, span)
+        if bed > 0 {
+            let efficiency = min(1, night.asleepHours / bed)
+            parts.append((min(1, max(0, (efficiency - 0.70) / 0.25)), 0.10))
+        }
         if span > 0 {
-            let efficiency = min(1, night.asleepHours / span)
-            parts.append((min(1, max(0, (efficiency - 0.75) / 0.20)), 0.15))
+            // Up to 10 minutes awake is normal; 90 minutes or more gives nothing.
+            parts.append((min(1, max(0, 1 - (awakeMinutes(night) - 10) / 80)), 0.10))
+        }
+        if let awakenings = night.awakenings {
+            let long = Double(night.longAwakenings ?? 0)
+            let penalty = Double(max(0, awakenings - 3)) * 0.08 + long * 0.15
+            parts.append((max(0, 1 - penalty), 0.10))
         }
         if let deep = night.deepHours, let rem = night.remHours {
             parts.append((min(1, max(0, (deep + rem) / night.asleepHours / 0.40)), 0.20))
@@ -394,10 +431,62 @@ enum RheosRecovery {
         let midpoints = history.map { midpoint($0, calendar: calendar) }
         if midpoints.count >= 5, let usual = RheosStats.median(midpoints) {
             let off = abs(midpoint(night, calendar: calendar) - usual)
-            parts.append((max(0, 1 - off / 2), 0.15))
+            parts.append((max(0, 1 - off / 2), 0.10))
         }
         let total = parts.reduce(0) { $0 + $1.weight }
         return 100 * parts.reduce(0) { $0 + $1.value * $1.weight } / total
+    }
+
+    /// Minutes awake between falling asleep and waking up: the stretches without sleep in the window,
+    /// or the awake samples if those say more.
+    static func awakeMinutes(_ night: RheosNight) -> Double {
+        let span = night.end.timeIntervalSince(night.start) / 3600
+        return max(0, span - night.asleepHours, night.awakeHours ?? 0) * 60
+    }
+
+    /// HRV against the person's own nights on a log scale: RMSSD when the night and the baseline have
+    /// it, otherwise Apple's SDNN.
+    static func hrv(_ night: RheosNight, history: [RheosNight]) -> (z: Double, name: String, value: Double, history: [Double])? {
+        if let rmssd = night.hrvRMSSD, rmssd > 0,
+           let z = robustZ(log(rmssd), history.compactMap(\.hrvRMSSD).filter { $0 > 0 }.map { log($0) }, floor: 0.05) {
+            return (z, "HRV (RMSSD)", rmssd, history.compactMap(\.hrvRMSSD))
+        }
+        if let sdnn = night.hrvSDNN, sdnn > 0,
+           let z = robustZ(log(sdnn), history.compactMap(\.hrvSDNN).filter { $0 > 0 }.map { log($0) }, floor: 0.05) {
+            return (z, "HRV (SDNN)", sdnn, history.compactMap(\.hrvSDNN))
+        }
+        return nil
+    }
+
+    /// How far heart rate fell during sleep and when it reached its low, from heart rate averaged in
+    /// 5-minute buckets (bucket start, bpm) from an hour before sleep to waking up. Each bucket is
+    /// smoothed with the median of the buckets within 10 minutes, so one low reading is not the low.
+    /// The dip is the percent from the hour before sleep (or, without readings there, the first 30
+    /// minutes of sleep) to that low. Needs at least 12 buckets during sleep.
+    static func heartRateCourse(
+        _ buckets: [(date: Date, bpm: Double)],
+        sleepStart: Date,
+        sleepEnd: Date
+    ) -> (dip: Double, hoursToMinimum: Double, minimum: Double)? {
+        let valid = buckets.filter { $0.bpm.isFinite && $0.bpm >= 25 && $0.bpm <= 220 }.sorted { $0.date < $1.date }
+        let asleep = valid.filter { $0.date >= sleepStart && $0.date < sleepEnd }
+        guard asleep.count >= 12 else { return nil }
+        var smoothedLow: (date: Date, bpm: Double)?
+        for bucket in asleep {
+            let near = asleep.filter { abs($0.date.timeIntervalSince(bucket.date)) <= 10 * 60 }.map { $0.bpm }
+            guard near.count >= 3, let smoothed = RheosStats.median(near) else { continue }
+            if let current = smoothedLow, smoothed >= current.bpm { continue }
+            smoothedLow = (date: bucket.date, bpm: smoothed)
+        }
+        guard let lowest = smoothedLow else { return nil }
+        let before = valid.filter { $0.date >= sleepStart.addingTimeInterval(-3600) && $0.date < sleepStart }.map { $0.bpm }
+        let early = asleep.filter { $0.date < sleepStart.addingTimeInterval(30 * 60) }.map { $0.bpm }
+        guard let reference = RheosStats.mean(before.count >= 3 ? before : early), reference > 0 else { return nil }
+        return (
+            dip: max(0, (reference - lowest.bpm) / reference * 100),
+            hoursToMinimum: max(0, lowest.date.timeIntervalSince(sleepStart) / 3600),
+            minimum: lowest.bpm
+        )
     }
 
     /// Hours from noon before the wake-up day to the middle of the night, so 23:00–07:00 is 15.
@@ -558,6 +647,127 @@ enum RheosRecovery {
     }
 }
 
+/// Early warning for a possible illness, from several signals together against the person's own
+/// baseline: sleeping heart rate up, HRV down, breathing rate or wrist temperature up, a worse
+/// sleep than usual (all against the last 60 nights), and the loop's insulin or the glucose running
+/// higher than usual. It only raises a flag and a question for the chat. It never doses, never
+/// starts an override and never changes a Trio setting; starting „Krank“ stays the person's choice.
+enum RheosIllness {
+    static let message = "Mögliche Krankheit – Override 'Krank' vorschlagen?"
+    /// Signals that point to an infection more than to a short or restless night.
+    static let bodyKinds: Set<String> = ["heart", "breathing", "temperature"]
+
+    struct Warning: Equatable {
+        var day: Date
+        var flagged: Bool
+        var signals: [RheosIllnessSignal]
+        /// `RheosIllness.message` when flagged, otherwise empty.
+        var message: String
+        /// One line for the chat.
+        var summary: String
+    }
+
+    /// Body signals of one night against the person's own nights before it.
+    static func nightSignals(_ night: RheosNight, history: [RheosNight], calendar: Calendar) -> [RheosIllnessSignal] {
+        var signals: [RheosIllnessSignal] = []
+        let hearts = history.compactMap(\.sleepingHeartRate)
+        if let heart = night.sleepingHeartRate, let usual = RheosStats.median(hearts),
+           let z = RheosRecovery.robustZ(heart, hearts, floor: 1), z >= 1.5, heart - usual >= 3 {
+            signals.append(.init(kind: "heart", text: String(format: "Schlafpuls %+.0f/min", heart - usual)))
+        }
+        if let hrv = RheosRecovery.hrv(night, history: history), hrv.z <= -1.5 {
+            let usual = RheosStats.median(hrv.history.filter { $0 > 0 }) ?? hrv.value
+            signals.append(.init(kind: "hrv", text: String(format: "HRV %.0f ms (üblich %.0f)", hrv.value, usual)))
+        }
+        let breathing = history.compactMap(\.respiratoryRate)
+        if let rate = night.respiratoryRate, let usual = RheosStats.median(breathing),
+           let z = RheosRecovery.robustZ(rate, breathing, floor: 0.3), z >= 1.5, rate - usual >= 0.7 {
+            signals.append(.init(kind: "breathing", text: String(format: "Atmung %+.1f/min", rate - usual)))
+        }
+        let temperatures = history.compactMap(\.wristTemperature)
+        if let temperature = night.wristTemperature, let usual = RheosStats.median(temperatures),
+           let z = RheosRecovery.robustZ(temperature, temperatures, floor: 0.1), z >= 1.5, temperature - usual >= 0.3 {
+            signals.append(.init(kind: "temperature", text: String(format: "Handgelenk %+.1f °C", temperature - usual)))
+        }
+        let recent = Array(history.suffix(RheosRecovery.baselineNights))
+        let usualScores = recent.compactMap { RheosRecovery.sleepScore($0, history: recent, calendar: calendar) }
+        if usualScores.count >= RheosRecovery.minimumBaselineDays,
+           let usual = RheosStats.median(usualScores),
+           let score = RheosRecovery.sleepScore(night, history: history, calendar: calendar),
+           score <= usual - 12 {
+            signals.append(.init(kind: "sleep", text: String(format: "Schlaf-Score %.0f (üblich %.0f)", score, usual)))
+        }
+        return signals
+    }
+
+    /// Today's warning from the stored night signals and the loop's last days. Nil without any signal.
+    static func check(
+        dataset: RheosDataset,
+        scheduledBasal: [Double],
+        now: Date,
+        calendar: Calendar
+    ) -> Warning? {
+        let today = calendar.startOfDay(for: now)
+        var signals = dataset.wearableDays.first { calendar.isDate($0.day, inSameDayAs: today) }?.illnessSignals ?? []
+        if let insulin = insulinSignal(dataset: dataset, scheduledBasal: scheduledBasal, today: today, calendar: calendar) {
+            signals.append(insulin)
+        }
+        if let glucose = glucoseSignal(dataset.glucose, now: now, calendar: calendar) {
+            signals.append(glucose)
+        }
+        guard !signals.isEmpty else { return nil }
+        let kinds = Set(signals.map(\.kind))
+        let body = kinds.intersection(bodyKinds).count
+        let night = kinds.subtracting(["insulin", "glucose"]).count
+        // One restless night or a big meal is not an illness: it takes a body sign and two more, or
+        // two body signs together.
+        let flagged = (body >= 1 && night >= 2 && kinds.count >= 3) || body >= 2
+        let list = signals.map(\.text).joined(separator: ", ")
+        let summary = flagged
+            ? "\(message) Gegen deine eigene Basis: \(list). Rheos dosiert davon nichts und startet nichts von selbst."
+            : "Einzelne Abweichungen gegen deine eigene Basis: \(list). Kein Hinweis auf Krankheit."
+        return Warning(day: today, flagged: flagged, signals: signals, message: flagged ? message : "", summary: summary)
+    }
+
+    /// The loop's own insulin of the last complete day at least 20 % over the median of the 14 days before.
+    private static func insulinSignal(
+        dataset: RheosDataset,
+        scheduledBasal: [Double],
+        today: Date,
+        calendar: Calendar
+    ) -> RheosIllnessSignal? {
+        let automatic = RheosDeliveredBasal.dailyAutomatic(dataset: dataset, scheduledBasal: scheduledBasal, calendar: calendar)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today.addingTimeInterval(-86400)
+        let candidates = automatic.keys.filter { $0 >= yesterday }.sorted()
+        guard let day = candidates.last, let value = automatic[day] else { return nil }
+        let before = automatic.filter { $0.key < day && day.timeIntervalSince($0.key) <= 15 * 86400 }.map { $0.value }
+        guard before.count >= 7, let usual = RheosStats.median(before), usual > 0, value >= usual * 1.2 else { return nil }
+        return RheosIllnessSignal(kind: "insulin", text: String(format: "Loop-Insulin %+.0f %%", (value / usual - 1) * 100))
+    }
+
+    /// Glucose of the last 12 hours against what is usual for the same hours in the 14 days before.
+    private static func glucoseSignal(_ glucose: [RheosGlucosePoint], now: Date, calendar: Calendar) -> RheosIllnessSignal? {
+        let recentStart = now.addingTimeInterval(-12 * 3600)
+        let historyEnd = now.addingTimeInterval(-24 * 3600)
+        let historyStart = now.addingTimeInterval(-15 * 86400)
+        var byHour: [Int: [Double]] = [:]
+        for point in glucose where point.mgdl > 0 && point.date >= historyStart && point.date < historyEnd {
+            byHour[calendar.component(.hour, from: point.date), default: []].append(point.mgdl)
+        }
+        var usualByHour: [Int: Double] = [:]
+        for (hour, values) in byHour where values.count >= 24 {
+            usualByHour[hour] = RheosStats.median(values)
+        }
+        let differences = glucose.compactMap { point -> Double? in
+            guard point.mgdl > 0, point.date >= recentStart, point.date <= now,
+                  let usual = usualByHour[calendar.component(.hour, from: point.date)] else { return nil }
+            return point.mgdl - usual
+        }
+        guard differences.count >= 60, let mean = RheosStats.mean(differences), mean >= 25 else { return nil }
+        return RheosIllnessSignal(kind: "glucose", text: String(format: "Glukose %+.0f mg/dL über dem für diese Stunden Üblichen", mean))
+    }
+}
+
 /// Builds the main sleep of each night from Apple Health's sleep samples. Several apps can write
 /// sleep for the same night; each night uses the one source with the most sleep, and overlapping
 /// samples are merged, so nothing is counted twice. A night belongs to the day the person woke up.
@@ -578,6 +788,10 @@ enum RheosSleepNights {
         var deepHours: Double?
         var remHours: Double?
         var awakeHours: Double
+        /// Window joined with overlapping inBed samples of any source; nil without inBed.
+        var timeInBedHours: Double? = nil
+        var awakenings: Int = 0
+        var longAwakenings: Int = 0
     }
 
     static let asleepStages: Set<String> = ["asleep", "core", "deep", "rem"]
@@ -585,9 +799,13 @@ enum RheosSleepNights {
     static let maximumGap: TimeInterval = 60 * 60
     /// Shorter sleep is a nap and not a night.
     static let minimumNightHours = 3.0
+    /// An awakening is a stretch without sleep of at least this long inside the night.
+    static let awakeningSeconds: TimeInterval = 3 * 60
+    static let longAwakeningSeconds: TimeInterval = 15 * 60
 
     static func windows(_ samples: [Sample], calendar: Calendar) -> [Window] {
         var best: [Date: (window: Window, staged: Bool)] = [:]
+        let inBed = samples.filter { $0.stage == "inBed" && $0.end > $0.start }
         for (_, own) in Dictionary(grouping: samples, by: \.source) {
             let asleep = own.filter { asleepStages.contains($0.stage) && $0.end > $0.start }.sorted { $0.start < $1.start }
             var sessions: [[Sample]] = []
@@ -604,6 +822,14 @@ enum RheosSleepNights {
                 guard hours >= minimumNightHours else { continue }
                 let staged = session.contains { $0.stage == "deep" || $0.stage == "rem" || $0.stage == "core" }
                 let awake = own.filter { $0.stage == "awake" && $0.start >= start && $0.end <= end }
+                let breaks = gaps(spans(session), from: start, to: end)
+                // inBed from any app, within three hours of the sleep, so the phone's bedtime counts too.
+                let bed = inBed.compactMap { sample -> (start: Date, end: Date)? in
+                    let clippedStart = max(sample.start, start.addingTimeInterval(-3 * 3600))
+                    let clippedEnd = min(sample.end, end.addingTimeInterval(3 * 3600))
+                    guard clippedEnd > clippedStart, sample.end > start, sample.start < end else { return nil }
+                    return (start: clippedStart, end: clippedEnd)
+                }
                 let window = Window(
                     day: calendar.startOfDay(for: end),
                     start: start,
@@ -611,7 +837,10 @@ enum RheosSleepNights {
                     asleepHours: hours,
                     deepHours: staged ? stageHours("deep", in: session) : nil,
                     remHours: staged ? stageHours("rem", in: session) : nil,
-                    awakeHours: unionHours(spans(awake))
+                    awakeHours: unionHours(spans(awake)),
+                    timeInBedHours: bed.isEmpty ? nil : unionHours(bed + [(start: start, end: end)]),
+                    awakenings: breaks.filter { $0 >= awakeningSeconds }.count,
+                    longAwakenings: breaks.filter { $0 >= longAwakeningSeconds }.count
                 )
                 if let current = best[window.day] {
                     // More sleep wins; with about the same sleep, the source with stages wins.
@@ -628,6 +857,22 @@ enum RheosSleepNights {
 
     private static func spans(_ samples: [Sample]) -> [(start: Date, end: Date)] {
         samples.map { sample -> (start: Date, end: Date) in (start: sample.start, end: sample.end) }
+    }
+
+    /// Lengths in seconds of the stretches between `from` and `to` that no interval covers.
+    static func gaps(_ intervals: [(start: Date, end: Date)], from: Date, to: Date) -> [TimeInterval] {
+        let sorted = intervals.filter { $0.end > $0.start }.sorted { $0.start < $1.start }
+        var result: [TimeInterval] = []
+        var cursor = from
+        for interval in sorted {
+            if interval.start > cursor {
+                result.append(min(interval.start, to).timeIntervalSince(cursor))
+            }
+            if interval.end > cursor { cursor = interval.end }
+            if cursor >= to { break }
+        }
+        if cursor < to { result.append(to.timeIntervalSince(cursor)) }
+        return result.filter { $0 > 0 }
     }
 
     private static func stageHours(_ stage: String, in session: [Sample]) -> Double {

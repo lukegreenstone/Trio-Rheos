@@ -579,6 +579,9 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
         let rheos = rheosCoordinator.watchSnapshot()
         dictionary[WatchMessageKeys.rheosMode] = rheos.mode
         dictionary[WatchMessageKeys.rheosChatReply] = rheos.chatReply
+        if let recovery = rheos.recovery {
+            dictionary[WatchMessageKeys.rheosRecovery] = recovery.payload
+        }
         dictionary[WatchMessageKeys.rheosSuggestions] = rheos.suggestions.map { line in
             [
                 "id": line.id,
@@ -1039,7 +1042,7 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
     private func pushRheosSnapshot() {
         guard let session, session.activationState == .activated else { return }
         let snapshot = rheosCoordinator.watchSnapshot()
-        let message: [String: Any] = [
+        var fields: [String: Any] = [
             WatchMessageKeys.rheosMode: snapshot.mode,
             WatchMessageKeys.rheosChatReply: snapshot.chatReply,
             WatchMessageKeys.rheosSuggestions: snapshot.suggestions.map { line in
@@ -1051,6 +1054,10 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                 ]
             }
         ]
+        if let recovery = snapshot.recovery {
+            fields[WatchMessageKeys.rheosRecovery] = recovery.payload
+        }
+        let message = fields
         if session.isReachable {
             session.sendMessage(message, replyHandler: nil) { _ in
                 session.transferUserInfo(message)

@@ -73,6 +73,8 @@ enum WatchMessageKeys {
     static let rheosSuggestionID = "rheosSuggestionID"
     static let rheosChat = "rheosChat"
     static let rheosChatReply = "rheosChatReply"
+    /// Today's recovery as a small dictionary: score, sleep, illness flag, one line. No Health samples.
+    static let rheosRecovery = "rheosRecovery"
 
     // Forecast
     static let showForecastWatch = "showForecastWatch"

@@ -114,6 +114,11 @@ struct WatchHistoryLine: Identifiable, Equatable {
     var rheosMode: String = "aus"
     var rheosSuggestions: [WatchRheosSuggestion] = []
     var rheosChatReply: String = ""
+    /// Today's recovery as the phone computed it. Only scores and one line arrive, no Health samples.
+    var rheosRecoveryScore: Int?
+    var rheosSleepScore: Int?
+    var rheosIllness: Bool = false
+    var rheosRecoveryLine: String = ""
     var silenceUntil: Date?
 
     // Acknowlegement handling
@@ -453,6 +458,7 @@ struct WatchHistoryLine: Identifiable, Equatable {
         let hasRheos = message[WatchMessageKeys.rheosMode] != nil
             || message[WatchMessageKeys.rheosChatReply] != nil
             || message[WatchMessageKeys.rheosSuggestions] != nil
+            || message[WatchMessageKeys.rheosRecovery] != nil
         guard hasRheos,
               message[WatchMessageKeys.watchState] == nil,
               message[WatchMessageKeys.bolus] == nil,
@@ -965,6 +971,12 @@ struct WatchHistoryLine: Identifiable, Equatable {
         }
         if let reply = message[WatchMessageKeys.rheosChatReply] as? String {
             rheosChatReply = reply
+        }
+        if let recovery = message[WatchMessageKeys.rheosRecovery] as? [String: Any] {
+            rheosRecoveryScore = (recovery["score"] as? NSNumber)?.intValue
+            rheosSleepScore = (recovery["sleep"] as? NSNumber)?.intValue
+            rheosIllness = (recovery["illness"] as? Bool) ?? false
+            rheosRecoveryLine = String(((recovery["line"] as? String) ?? "").prefix(120))
         }
         if let rows = message[WatchMessageKeys.rheosSuggestions] as? [[String: Any]] {
             rheosSuggestions = rows.compactMap { row in

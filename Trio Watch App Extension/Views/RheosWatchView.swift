@@ -15,6 +15,11 @@ struct RheosWatchView: View {
                     .font(.headline)
                 Text(state.currentGlucose)
                     .font(.title2)
+                if !state.rheosRecoveryLine.isEmpty {
+                    Text(state.rheosRecoveryLine)
+                        .font(.caption)
+                        .foregroundStyle(state.rheosIllness ? Color.orange : Color.secondary)
+                }
                 Text("Urgent low under 55 mg/dL still sounds and vibrates. This page does not bolus.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)

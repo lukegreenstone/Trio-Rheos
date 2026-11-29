@@ -335,6 +335,9 @@ enum RheosChatTools {
         }
         let status = RheosRecovery.status(dataset: dataset, scheduledBasal: scheduledBasal, accepted: false, now: now, calendar: calendar)
         lines.append(status.detail)
+        if let illness = RheosIllness.check(dataset: dataset, scheduledBasal: scheduledBasal, now: now, calendar: calendar) {
+            lines.append(illness.summary)
+        }
         return lines.joined(separator: "\n")
     }
 
