@@ -1432,6 +1432,17 @@ final class RheosCoreTests: XCTestCase {
         XCTAssertEqual(taken?.carbs, 30)
         XCTAssertEqual(taken?.fat, 10)
         XCTAssertNil(RheosMealDraftStore.take(defaults: defaults))
+
+        // A draft older than 30 minutes is stale and discarded.
+        let savedAt = Date(timeIntervalSince1970: 1_000_000)
+        RheosMealDraftStore.save(
+            RheosMealEstimate(carbs: 50, fat: 5, protein: 5, kcal: nil, note: "alt"),
+            defaults: defaults,
+            now: savedAt
+        )
+        XCTAssertEqual(RheosMealDraftStore.peek(defaults: defaults, now: savedAt.addingTimeInterval(29 * 60))?.carbs, 50)
+        XCTAssertNil(RheosMealDraftStore.take(defaults: defaults, now: savedAt.addingTimeInterval(31 * 60)))
+        XCTAssertNil(defaults.data(forKey: RheosMealDraftStore.key))
     }
 
     func testHourLogUpdatesInsteadOfRepeating() {

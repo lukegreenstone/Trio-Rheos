@@ -120,6 +120,18 @@ enum RheosCloudChat {
     static let previousBaseURL = "https://api.openai.com/v1"
     static let previousModel = "gpt-4o-mini"
     static let requestTimeout: TimeInterval = 120
+    /// Meal estimates give up after this; the caller then uses Apple on the device or the local grams.
+    static let mealTimeout: TimeInterval = 9
+    static let mealMaxTokens = 400
+    static let xaiHost = "api.x.ai"
+    static let xaiNoReasoningEffortKey = "rheos.llm.xaiNoReasoningEffort"
+    /// Hard 9 s limit for the whole meal request, not only between packets.
+    static let mealSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = mealTimeout
+        configuration.timeoutIntervalForResource = mealTimeout
+        return URLSession(configuration: configuration)
+    }()
 
     static func sourceName(model: String) -> String {
         if model.lowercased().contains("grok") { return "Grok" }
@@ -211,8 +223,8 @@ enum RheosCloudChat {
         return await reply(prompt: prompt, resolver: resolver)
     }
 
-    static func perform(extra: [String: Any], resolver: Resolver) async -> RheosCloudOutcome {
-        switch await performMessage(extra: extra, resolver: resolver) {
+    static func perform(extra: [String: Any], resolver: Resolver, meal: Bool = false) async -> RheosCloudOutcome {
+        switch await performMessage(extra: extra, resolver: resolver, meal: meal) {
         case let .failure(text):
             return .failure(text)
         case let .message(message, model):
@@ -223,7 +235,27 @@ enum RheosCloudChat {
         }
     }
 
-    static func performMessage(extra: [String: Any], resolver: Resolver) async -> RheosCloudMessage {
+    /// True when the endpoint is xAI's own API (meal extras are only sent there).
+    static func isXAI(base: String) -> Bool {
+        URL(string: base)?.host?.lowercased() == xaiHost
+    }
+
+    /// Meal requests to api.x.ai: compact JSON system prompt, low reasoning effort and a token cap.
+    /// Other endpoints get the body unchanged.
+    static func mealPayload(_ payload: [String: Any], reasoningEffort: Bool) -> [String: Any] {
+        var adjusted = payload
+        var messages = (payload["messages"] as? [[String: Any]]) ?? []
+        messages.removeAll { ($0["role"] as? String) == "system" }
+        messages.insert(["role": "system", "content": RheosMealText.compactSystem], at: 0)
+        adjusted["messages"] = messages
+        adjusted["max_tokens"] = mealMaxTokens
+        if reasoningEffort {
+            adjusted["reasoning_effort"] = "low"
+        }
+        return adjusted
+    }
+
+    static func performMessage(extra: [String: Any], resolver: Resolver, meal: Bool = false) async -> RheosCloudMessage {
         guard let keychain = resolver.resolve(Keychain.self) else {
             return .failure("Grok: der Schlüsselbund ist nicht erreichbar.")
         }
@@ -239,24 +271,48 @@ enum RheosCloudChat {
         guard let url = URL(string: base + "/chat/completions") else {
             return .failure("\(name): die Basis-URL ist ungültig.")
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = requestTimeout
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        let timeout = meal ? mealTimeout : requestTimeout
+        let session = meal ? mealSession : URLSession.shared
+        let xaiMeal = meal && isXAI(base: base)
         var payload = extra
         payload["model"] = model
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        let downloaded: (Data, URLResponse)
-        do {
-            downloaded = try await URLSession.shared.data(for: request)
-        } catch {
-            let timedOut = (error as? URLError)?.code == .timedOut
-            debug(.default, "Rheos cloud request failed, timeout=\(timedOut)")
-            if timedOut {
-                return .failure("\(name): Zeitüberschreitung nach 120 Sekunden.")
+        // An xAI model that rejects reasoning_effort is remembered and asked again once without it.
+        var sendsReasoningEffort = xaiMeal && !UserDefaults.standard.bool(forKey: xaiNoReasoningEffortKey)
+        var downloaded: (Data, URLResponse)?
+        for _ in 0 ..< 2 {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = timeout
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            let body = xaiMeal ? mealPayload(payload, reasoningEffort: sendsReasoningEffort) : payload
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            let attempt: (Data, URLResponse)
+            do {
+                attempt = try await session.data(for: request)
+            } catch {
+                let timedOut = (error as? URLError)?.code == .timedOut
+                debug(.default, "Rheos cloud request failed, meal=\(meal), timeout=\(timedOut)")
+                if timedOut {
+                    return .failure("\(name): Zeitüberschreitung nach \(Int(timeout)) Sekunden.")
+                }
+                return .failure("\(name): keine Verbindung.")
             }
-            return .failure("\(name): keine Verbindung.")
+            if sendsReasoningEffort,
+               let http = attempt.1 as? HTTPURLResponse,
+               http.statusCode == 400,
+               (String(data: attempt.0, encoding: .utf8) ?? "").lowercased().contains("reasoning")
+            {
+                debug(.default, "Rheos xAI meal: model rejects reasoning_effort, asking again without it")
+                UserDefaults.standard.set(true, forKey: xaiNoReasoningEffortKey)
+                sendsReasoningEffort = false
+                continue
+            }
+            downloaded = attempt
+            break
+        }
+        guard let downloaded else {
+            return .failure("\(name): keine Antwort.")
         }
         let (data, response) = downloaded
         guard let http = response as? HTTPURLResponse else {

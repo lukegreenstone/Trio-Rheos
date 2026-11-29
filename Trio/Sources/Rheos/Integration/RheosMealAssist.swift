@@ -1,5 +1,7 @@
 import Foundation
+import ImageIO
 import Swinject
+import UniformTypeIdentifiers
 
 /// Optional online photo estimate. Uses the same Keychain key as the Rheos chat.
 /// Offline, or without a key, the caller keeps the typed carbs, fat and protein.
@@ -40,7 +42,16 @@ enum RheosMealAssist {
         }
         let prompt = RheosMealText.prompt(for: trimmed)
         if RheosCloudPolicy.allowsCloud() {
-            let outcome = await RheosCloudChat.reply(prompt: prompt, resolver: resolver)
+            // Same body as the chat reply; `meal` adds the 9 s limit and, for api.x.ai only, the compact extras.
+            let body: [String: Any] = [
+                "messages": [
+                    ["role": "system", "content": RheosChatParser.instructions()],
+                    ["role": "user", "content": prompt]
+                ]
+            ]
+            let outcome = await RheosCloudChat.perform(extra: body, resolver: resolver, meal: true)
+            // A newer request replaced this one; its result is ignored, so skip the Apple fallback too.
+            if Task.isCancelled { return (nil, "") }
             switch outcome {
             case let .success(text, model):
                 if let estimate = RheosMealParser.estimate(in: text) {
@@ -63,7 +74,9 @@ enum RheosMealAssist {
             debug(.default, "Rheos meal photo: cloud switch off")
             return (nil, "Foto-Schätzung braucht die Cloud-Auswertung. Sie ist aus. Bitte Gramm eintragen. Ein Foto geht nicht an Apple Foundation Models.")
         }
-        let encoded = jpeg.base64EncodedString()
+        let small = RheosMealImage.downscaled(jpeg) ?? jpeg
+        debug(.default, "Rheos meal photo \(jpeg.count / 1024) KB -> \(small.count / 1024) KB")
+        let encoded = small.base64EncodedString()
         let body: [String: Any] = [
             "messages": [
                 [
@@ -75,7 +88,7 @@ enum RheosMealAssist {
                 ]
             ]
         ]
-        let outcome = await RheosCloudChat.perform(extra: body, resolver: resolver)
+        let outcome = await RheosCloudChat.perform(extra: body, resolver: resolver, meal: true)
         switch outcome {
         case let .success(text, model):
             if let estimate = RheosMealParser.estimate(in: text) {
@@ -105,6 +118,65 @@ enum RheosMealAssist {
         #endif
         return (nil, "\(missing) Apple auf dem Gerät braucht iOS 26. Bitte Gramm eintragen.")
     }
+}
+
+/// Shrinks a meal photo before upload: longest side 1024 px, orientation applied, JPEG 0.7.
+enum RheosMealImage {
+    static let maxPixelSize = 1024
+    static let jpegQuality = 0.7
+
+    static func downscaled(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        let properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: jpegQuality]
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
+    }
+}
+
+/// The grams shown at once while the remote estimate runs: the person's learned grams for the
+/// chosen quick kind, or for "Mittel" when none is chosen. Only fills fields; never doses.
+enum RheosMealInstant {
+    static func estimate(kind: RheosMealKind?) -> (meal: RheosMealEstimate, kind: RheosMealKind, count: Int) {
+        let base: RheosMealKind = (kind == nil || kind == .ai) ? .medium : (kind ?? .medium)
+        let learned = RheosMealKindLearning.suggestion(for: base, entries: RheosMealKindLearning.load())
+        let meal = RheosMealEstimate(carbs: learned.carbs, fat: learned.fat, protein: learned.protein, kcal: nil, note: "")
+        return (meal, base, learned.count)
+    }
+
+    static func status(kind: RheosMealKind, count: Int) -> String {
+        let origin = count >= RheosMealKindLearning.minimumEntries
+            ? "gelernt aus \(count) deiner Mahlzeiten"
+            : "Startwert"
+        return "Sofort-Schätzung \(kind.title) (\(origin)) in leeren Feldern. Die genauere Schätzung läuft, deine Eingaben bleiben."
+    }
+}
+
+/// What a meal estimate is made from.
+enum RheosMealRequest: Sendable {
+    case text(String)
+    case photo(Data)
+}
+
+/// Meal grams the person typed while an estimate was running; a late result leaves them alone.
+enum RheosMealField: Hashable {
+    case carbs
+    case fat
+    case protein
 }
 
 enum RheosLoopFactorLoader {

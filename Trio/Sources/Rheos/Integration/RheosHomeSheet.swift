@@ -43,6 +43,7 @@ struct RheosHomeSheet: View {
                             Task { await ask() }
                         }
                     }
+                    .buttonStyle(.borderless)
                     if !answer.isEmpty {
                         Text(answer).font(.footnote)
                     }
@@ -60,11 +61,13 @@ struct RheosHomeSheet: View {
                 Button("Schließen") { dismiss() }
             }
         }
+        // Presented from the stable NavigationStack, not from the lazy Form row. The picker
+        // only reports; closing it is this binding alone, so it is dismissed once.
         .fullScreenCover(isPresented: $showCamera) {
-            RheosCameraPicker { data in
-                cameraJPEG = data
-                showCamera = false
-            }
+            RheosCameraPicker(
+                onImage: { data in cameraJPEG = data },
+                onClose: { showCamera = false }
+            )
         }
     }
 
@@ -105,6 +108,11 @@ struct RheosMealForm: View {
     @State private var photo: PhotosPickerItem?
     @State private var kind: RheosMealKind?
     @State private var aiCarbs: Double?
+    /// Fields the person typed into since the running estimate started.
+    @State private var edited: Set<RheosMealField> = []
+    /// Only one estimate at a time; a newer one cancels this and the older result is ignored.
+    @State private var estimateTask: Task<Void, Never>?
+    @State private var estimateID = UUID()
 
     var body: some View {
         Section("Mahlzeit") {
@@ -119,9 +127,9 @@ struct RheosMealForm: View {
                 }
             }
             TextField("Beschreibung", text: $note)
-            TextField("Kohlenhydrate g", text: $carbs)
-            TextField("Fett g", text: $fat)
-            TextField("Protein g", text: $protein)
+            TextField("Kohlenhydrate g", text: tracked($carbs, .carbs))
+            TextField("Fett g", text: tracked($fat, .fat))
+            TextField("Protein g", text: tracked($protein, .protein))
             HStack {
                 PhotosPicker(selection: $photo, matching: .images) { Text("Mediathek") }
                 Button("Kamera") {
@@ -133,14 +141,15 @@ struct RheosMealForm: View {
                 }
                 RheosMicButton(onText: { note = $0 }, onFailure: { status = $0 })
             }
-            Button("Schätzen") {
-                Task { await estimate() }
-            }
+            // Borderless, so a tap in this row hits only the button under the finger.
+            .buttonStyle(.borderless)
+            Button("Schätzen") { startEstimate(.text(note)) }
             Button("In den Kohlenhydrat-Bildschirm") { stage() }
             if !status.isEmpty { Text(status).font(.footnote) }
         }
         .onChange(of: photo) { _, item in
             guard let item else { return }
+            photo = nil
             Task {
                 let data: Data?
                 do { data = try await item.loadTransferable(type: Data.self) } catch { data = nil }
@@ -148,18 +157,59 @@ struct RheosMealForm: View {
                     status = "Das Foto konnte nicht gelesen werden."
                     return
                 }
-                let result = await RheosMealAssist.estimate(jpeg: data, resolver: resolver)
-                show(result)
+                startEstimate(.photo(data))
             }
         }
         .onChange(of: cameraJPEG.wrappedValue) { _, data in
             guard let data else { return }
             cameraJPEG.wrappedValue = nil
-            Task {
-                let result = await RheosMealAssist.estimate(jpeg: data, resolver: resolver)
-                show(result)
-            }
+            startEstimate(.photo(data))
         }
+    }
+
+    /// A binding that marks the field as typed by the person. Filling it from code does not.
+    private func tracked(_ value: Binding<String>, _ field: RheosMealField) -> Binding<String> {
+        Binding(
+            get: { value.wrappedValue },
+            set: { newValue in
+                if newValue != value.wrappedValue { edited.insert(field) }
+                value.wrappedValue = newValue
+            }
+        )
+    }
+
+    /// Shows the learned grams at once, then refines them with the remote/Apple estimate.
+    /// It only fills fields; nothing here gives or offers a bolus.
+    private func startEstimate(_ request: RheosMealRequest) {
+        if case let .text(text) = request, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            status = "Bitte eine Beschreibung oder Gramm eintragen."
+            return
+        }
+        estimateTask?.cancel()
+        let id = UUID()
+        estimateID = id
+        edited = []
+        let instant = RheosMealInstant.estimate(kind: kind)
+        fill(instant.meal, emptyOnly: true)
+        status = RheosMealInstant.status(kind: instant.kind, count: instant.count)
+        estimateTask = Task {
+            let result: (RheosMealEstimate?, String)
+            switch request {
+            case let .text(text):
+                result = await RheosMealAssist.estimate(description: text, resolver: resolver)
+            case let .photo(data):
+                result = await RheosMealAssist.estimate(jpeg: data, resolver: resolver)
+            }
+            guard !Task.isCancelled, estimateID == id else { return }
+            estimateTask = nil
+            show(result)
+        }
+    }
+
+    private func cancelEstimate() {
+        estimateTask?.cancel()
+        estimateTask = nil
+        estimateID = UUID()
     }
 
     private func show(_ result: (RheosMealEstimate?, String)) {
@@ -172,14 +222,18 @@ struct RheosMealForm: View {
                 meal.carbs = (meal.carbs * learned.factor).rounded()
                 adjusted = String(format: " An dich angepasst ×%.2f (aus %d Mahlzeiten).", learned.factor, learned.count)
             }
-            fill(meal)
-            status = "Quelle: \(result.1).\(adjusted) Tippe auf den Kohlenhydrat-Bildschirm, du speicherst dort."
-        } else {
-            status = result.1
+            let kept = !edited.isEmpty ? " Deine Eingaben sind geblieben." : ""
+            fill(meal, emptyOnly: false)
+            status = "Quelle: \(result.1).\(adjusted)\(kept) Tippe auf den Kohlenhydrat-Bildschirm, du speicherst dort."
+        } else if !result.1.isEmpty {
+            status = result.1 + " Die Sofort-Schätzung bleibt stehen, bitte prüfen."
         }
     }
 
     private func choose(_ quick: RheosMealKind) {
+        // A kind picked by hand wins over an estimate that is still running.
+        cancelEstimate()
+        edited = []
         kind = quick
         aiCarbs = nil
         let learned = RheosMealKindLearning.suggestion(for: quick, entries: RheosMealKindLearning.load())
@@ -192,18 +246,22 @@ struct RheosMealForm: View {
             : "\(quick.title): Startwert. Ab \(RheosMealKindLearning.minimumEntries) gespeicherten Mahlzeiten lernt Rheos deine Menge."
     }
 
-    private func estimate() async {
-        let result = await RheosMealAssist.estimate(description: note, resolver: resolver)
-        show(result)
-    }
-
-    private func fill(_ meal: RheosMealEstimate) {
-        carbs = String(format: "%.0f", meal.carbs)
-        fat = String(format: "%.0f", meal.fat)
-        protein = String(format: "%.0f", meal.protein)
+    /// Writes the grams into fields the person has not typed into meanwhile.
+    /// `emptyOnly` also keeps every field that already holds a value (for the instant estimate).
+    private func fill(_ meal: RheosMealEstimate, emptyOnly: Bool) {
+        let typed = edited
+        func merged(_ current: String, _ value: Double, _ field: RheosMealField) -> String {
+            if typed.contains(field) { return current }
+            if emptyOnly, !current.trimmingCharacters(in: .whitespaces).isEmpty { return current }
+            return String(format: "%.0f", value)
+        }
+        carbs = merged(carbs, meal.carbs, .carbs)
+        fat = merged(fat, meal.fat, .fat)
+        protein = merged(protein, meal.protein, .protein)
     }
 
     private func stage() {
+        cancelEstimate()
         let draft = RheosMealEstimate(
             carbs: Double(carbs.replacingOccurrences(of: ",", with: ".")) ?? 0,
             fat: Double(fat.replacingOccurrences(of: ",", with: ".")) ?? 0,
@@ -250,6 +308,11 @@ struct RheosMicButton: View {
             } else {
                 start()
             }
+        }
+        // Leaving the screen ends dictation, so the microphone and audio session do not stay on.
+        .onDisappear {
+            session.stop()
+            listening = false
         }
     }
 
@@ -372,21 +435,11 @@ final class RheosSpeechSession: @unchecked Sendable {
     }
 }
 
-struct RheosCameraButton: View {
-    var onImage: (Data) -> Void
-    @State private var show = false
-
-    var body: some View {
-        Button("Kamera") { show = true }
-            .sheet(isPresented: $show) {
-                RheosCameraPicker(onImage: onImage)
-            }
-    }
-}
-
+/// The picker reports the photo and asks to close; the presenting view owns the
+/// `isPresented` binding, so there is exactly one dismissal (no extra `dismiss()`).
 struct RheosCameraPicker: UIViewControllerRepresentable {
     var onImage: (Data) -> Void
-    @Environment(\.dismiss) private var dismiss
+    var onClose: () -> Void
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
@@ -395,22 +448,35 @@ struct RheosCameraPicker: UIViewControllerRepresentable {
         return picker
     }
 
-    func updateUIViewController(_: UIImagePickerController, context _: Context) {}
+    func updateUIViewController(_: UIImagePickerController, context: Context) {
+        context.coordinator.parent = self
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let parent: RheosCameraPicker
+        var parent: RheosCameraPicker
+        private var closed = false
         init(parent: RheosCameraPicker) { self.parent = parent }
 
         func imagePickerController(
             _: UIImagePickerController,
             didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
         ) {
-            if let image = info[.originalImage] as? UIImage, let data = image.jpegData(compressionQuality: 0.6) {
-                parent.onImage(data)
-            }
-            parent.dismiss()
+            let data = (info[.originalImage] as? UIImage)?.jpegData(compressionQuality: 0.8)
+            close(with: data)
+        }
+
+        func imagePickerControllerDidCancel(_: UIImagePickerController) {
+            close(with: nil)
+        }
+
+        /// Runs once, whichever delegate call comes first.
+        private func close(with data: Data?) {
+            guard !closed else { return }
+            closed = true
+            if let data { parent.onImage(data) }
+            parent.onClose()
         }
     }
 }

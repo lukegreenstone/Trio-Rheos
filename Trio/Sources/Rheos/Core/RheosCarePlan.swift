@@ -390,6 +390,13 @@ enum RheosMealText {
         """
     }
 
+    /// System prompt for meal requests to api.x.ai, so the answer stays short and fast.
+    static let compactSystem = """
+    Du schätzt Nährwerte einer Mahlzeit. Antworte nur mit einem kompakten JSON-Objekt in einer Zeile \
+    mit den Zahlen-Schlüsseln carbs, fat, protein (Gramm) und kcal. Kein weiterer Text, kein Markdown, \
+    keine Begründung. Kein Bolus.
+    """
+
     static let photoPrompt = """
     Schätze Kohlenhydrate, Fett und Protein in Gramm für das Foto.
     Antworte nur mit einem JSON-Objekt. Die Schlüssel heißen carbs, fat, protein und kcal.

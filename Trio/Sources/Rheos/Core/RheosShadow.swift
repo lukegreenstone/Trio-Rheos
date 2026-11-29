@@ -56,23 +56,44 @@ struct RheosMealEstimate: Codable, Equatable {
 
 enum RheosMealDraftStore {
     static let key = "rheos.mealDraft"
+    static let savedAtKey = "rheos.mealDraft.savedAt"
+    /// A draft older than this is stale grams from an earlier meal and is discarded.
+    static let maxAge: TimeInterval = 30 * 60
 
     @discardableResult
-    static func save(_ estimate: RheosMealEstimate, defaults: UserDefaults = .standard) -> Bool {
+    static func save(_ estimate: RheosMealEstimate, defaults: UserDefaults = .standard, now: Date = Date()) -> Bool {
         guard let data = try? JSONEncoder().encode(estimate) else { return false }
         defaults.set(data, forKey: key)
+        defaults.set(now.timeIntervalSince1970, forKey: savedAtKey)
         return true
     }
 
-    static func peek(defaults: UserDefaults = .standard) -> RheosMealEstimate? {
+    /// Nil, and the draft removed, when it is older than `maxAge` or carries no save time
+    /// (a draft stored before the time was recorded).
+    static func peek(defaults: UserDefaults = .standard, now: Date = Date()) -> RheosMealEstimate? {
         guard let data = defaults.data(forKey: key) else { return nil }
+        let savedAt = defaults.object(forKey: savedAtKey) as? Double
+        guard let savedAt else {
+            discard(defaults: defaults)
+            return nil
+        }
+        let age = now.timeIntervalSince1970 - savedAt
+        guard age <= maxAge, age >= -60 else {
+            discard(defaults: defaults)
+            return nil
+        }
         return try? JSONDecoder().decode(RheosMealEstimate.self, from: data)
     }
 
-    static func take(defaults: UserDefaults = .standard) -> RheosMealEstimate? {
-        let value = peek(defaults: defaults)
-        defaults.removeObject(forKey: key)
+    static func take(defaults: UserDefaults = .standard, now: Date = Date()) -> RheosMealEstimate? {
+        let value = peek(defaults: defaults, now: now)
+        discard(defaults: defaults)
         return value
+    }
+
+    static func discard(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
+        defaults.removeObject(forKey: savedAtKey)
     }
 }
 

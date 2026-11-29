@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import Swinject
+import UIKit
 
 struct RheosSuggestionsView: View {
     let resolver: Resolver
@@ -18,6 +19,12 @@ struct RheosSuggestionsView: View {
     @State private var mealProtein = ""
     @State private var mealNote = ""
     @State private var photo: PhotosPickerItem?
+    @State private var showCamera = false
+    /// Meal fields the person typed into since the running estimate started.
+    @State private var mealEdited: Set<RheosMealField> = []
+    /// Only one meal estimate at a time; a newer one cancels this and the older result is ignored.
+    @State private var estimateTask: Task<Void, Never>?
+    @State private var estimateID = UUID()
     @State private var suggestions: [RheosChatSuggestion] = []
     @State private var siteName = ""
     @State private var care = RheosCareReport(
@@ -291,16 +298,15 @@ struct RheosSuggestionsView: View {
                     status = "Das Foto konnte nicht gelesen werden."
                     return
                 }
-                let result = await RheosMealAssist.estimate(jpeg: data, resolver: resolver)
-                if let estimate = result.0 {
-                    mealCarbs = format(estimate.carbs)
-                    mealFat = format(estimate.fat)
-                    mealProtein = format(estimate.protein)
-                    status = "Quelle: \(result.1). Tippe auf den Kohlenhydrat-Bildschirm."
-                } else {
-                    status = result.1
-                }
+                startEstimate(.photo(data))
             }
+        }
+        // On the Form, not on the lazy row: the row can be recycled while the camera is up.
+        .fullScreenCover(isPresented: $showCamera) {
+            RheosCameraPicker(
+                onImage: { data in startEstimate(.photo(data)) },
+                onClose: { showCamera = false }
+            )
         }
         .sheet(isPresented: $showWeeklyShare) {
             if let weeklyURL {
@@ -368,41 +374,28 @@ struct RheosSuggestionsView: View {
     private var mealSection: some View {
         Section("Mahlzeit") {
             TextField("Beschreibung oder Gramm", text: $mealNote)
-            TextField("Kohlenhydrate g", text: $mealCarbs)
-            TextField("Fett g", text: $mealFat)
-            TextField("Protein g", text: $mealProtein)
+            TextField("Kohlenhydrate g", text: trackedMeal($mealCarbs, .carbs))
+            TextField("Fett g", text: trackedMeal($mealFat, .fat))
+            TextField("Protein g", text: trackedMeal($mealProtein, .protein))
             HStack {
                 PhotosPicker(selection: $photo, matching: .images) {
                     Text("Foto")
                 }
-                RheosCameraButton { data in
-                    Task {
-                        let result = await RheosMealAssist.estimate(jpeg: data, resolver: resolver)
-                        if let estimate = result.0 {
-                            mealCarbs = format(estimate.carbs)
-                            mealFat = format(estimate.fat)
-                            mealProtein = format(estimate.protein)
-                            status = "Quelle: \(result.1). Tippe auf den Kohlenhydrat-Bildschirm."
-                        } else {
-                            status = result.1
-                        }
+                Button("Kamera") {
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        showCamera = true
+                    } else {
+                        status = "Keine Kamera auf diesem Gerät. Bitte Foto oder Gramm verwenden."
                     }
                 }
                 RheosMicButton { mealNote = $0 }
             }
-            Button("Beschreibung schätzen") {
-                Task {
-                    let result = await RheosMealAssist.estimate(description: mealNote, resolver: resolver)
-                    if let estimate = result.0 {
-                        mealCarbs = format(estimate.carbs)
-                        mealFat = format(estimate.fat)
-                        mealProtein = format(estimate.protein)
-                        status = "Quelle: \(result.1). Tippe auf den Kohlenhydrat-Bildschirm."
-                    } else {
-                        status = result.1
-                    }
-                }
+            // Borderless, so a tap in this row hits only the button under the finger.
+            .buttonStyle(.borderless)
+            if !status.isEmpty {
+                Text(status).font(.footnote)
             }
+            Button("Beschreibung schätzen") { startEstimate(.text(mealNote)) }
             Button("In den Kohlenhydrat-Bildschirm legen") { stageMeal(nil, open: true) }
             Button("Alkohol markieren") {
                 status = coordinator?.announce(kind: "alcohol", note: "Alkohol") ?? ""
@@ -419,7 +412,68 @@ struct RheosSuggestionsView: View {
         }
     }
 
+    /// A binding that marks the field as typed by the person. Filling it from code does not.
+    private func trackedMeal(_ value: Binding<String>, _ field: RheosMealField) -> Binding<String> {
+        Binding(
+            get: { value.wrappedValue },
+            set: { newValue in
+                if newValue != value.wrappedValue { mealEdited.insert(field) }
+                value.wrappedValue = newValue
+            }
+        )
+    }
+
+    /// Learned grams at once, then the remote/Apple estimate. Fills fields only, never a bolus.
+    private func startEstimate(_ request: RheosMealRequest) {
+        if case let .text(text) = request, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            status = "Bitte eine Beschreibung oder Gramm eintragen."
+            return
+        }
+        estimateTask?.cancel()
+        let id = UUID()
+        estimateID = id
+        mealEdited = []
+        let instant = RheosMealInstant.estimate(kind: nil)
+        fillMeal(instant.meal, emptyOnly: true)
+        status = RheosMealInstant.status(kind: instant.kind, count: instant.count)
+        estimateTask = Task {
+            let result: (RheosMealEstimate?, String)
+            switch request {
+            case let .text(text):
+                result = await RheosMealAssist.estimate(description: text, resolver: resolver)
+            case let .photo(data):
+                result = await RheosMealAssist.estimate(jpeg: data, resolver: resolver)
+            }
+            guard !Task.isCancelled, estimateID == id else { return }
+            estimateTask = nil
+            if let estimate = result.0 {
+                let kept = !mealEdited.isEmpty ? " Deine Eingaben sind geblieben." : ""
+                fillMeal(estimate, emptyOnly: false)
+                status = "Quelle: \(result.1).\(kept) Tippe auf den Kohlenhydrat-Bildschirm."
+            } else if !result.1.isEmpty {
+                status = result.1 + " Die Sofort-Schätzung bleibt stehen, bitte prüfen."
+            }
+        }
+    }
+
+    /// Writes the grams into fields the person has not typed into meanwhile.
+    /// `emptyOnly` also keeps every field that already holds a value.
+    private func fillMeal(_ meal: RheosMealEstimate, emptyOnly: Bool) {
+        let typed = mealEdited
+        func merged(_ current: String, _ value: Double, _ field: RheosMealField) -> String {
+            if typed.contains(field) { return current }
+            if emptyOnly, !current.trimmingCharacters(in: .whitespaces).isEmpty { return current }
+            return format(value)
+        }
+        mealCarbs = merged(mealCarbs, meal.carbs, .carbs)
+        mealFat = merged(mealFat, meal.fat, .fat)
+        mealProtein = merged(mealProtein, meal.protein, .protein)
+    }
+
     private func stageMeal(_ estimate: RheosMealEstimate?, open: Bool) {
+        estimateTask?.cancel()
+        estimateTask = nil
+        estimateID = UUID()
         let carbs = estimate?.carbs ?? number(mealCarbs)
         let fat = estimate?.fat ?? number(mealFat)
         let protein = estimate?.protein ?? number(mealProtein)
