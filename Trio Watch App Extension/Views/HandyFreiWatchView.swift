@@ -1176,7 +1176,8 @@ final class HandyFreiSession {
                     iob: lastIOB,
                     cob: lastCOB,
                     loopLine: state.handyFreiLoopLine,
-                    loopAgeMinutes: age
+                    loopAgeMinutes: age,
+                    history: readings
                 )
             }
             if determining || dosing {
@@ -1223,7 +1224,8 @@ final class HandyFreiSession {
                 iob: outcome.iob,
                 cob: outcome.cob,
                 loopLine: preview,
-                loopAgeMinutes: 0
+                loopAgeMinutes: 0,
+                history: readings
             )
         }
         log.append([

@@ -33,6 +33,10 @@ struct WatchHistoryLine: Identifiable, Equatable {
     var trend: String? = ""
     var delta: String? = "--"
     var glucoseValues: [(date: Date, glucose: Double, color: Color)] = []
+    /// The phone's display unit. Watch readings (always mg/dL) are converted to it, so the chart
+    /// never mixes mg/dL and mmol/L in one series.
+    var displayMmol = UserDefaults.standard.bool(forKey: WatchState.displayMmolKey)
+    static let displayMmolKey = "trio.watch.displayMmol"
     var minYAxisValue: Decimal = 39
     var maxYAxisValue: Decimal = 200
     var cob: String? = "--"
@@ -702,20 +706,36 @@ struct WatchHistoryLine: Identifiable, Equatable {
             }
         }
 
-        if let currentGlucose = message[WatchMessageKeys.currentGlucose] as? String {
-            self.currentGlucose = currentGlucose
+        if let units = message[WatchMessageKeys.units] as? String {
+            displayMmol = units == "mmol/L"
+            UserDefaults.standard.set(displayMmol, forKey: Self.displayMmolKey)
         }
 
-        if let currentGlucoseColorString = message[WatchMessageKeys.currentGlucoseColorString] as? String {
-            self.currentGlucoseColorString = currentGlucoseColorString
-        }
+        // During Handy-frei the watch reads the sensor itself. A phone push still carries the
+        // phone's last reading, which is older, and must not replace the watch's bubble.
+        let phoneNewest = (message[WatchMessageKeys.glucoseValues] as? [[String: Any]])?
+            .compactMap { $0["date"] as? TimeInterval }
+            .max()
+            .map { Date(timeIntervalSince1970: $0) }
+        let phoneBubbleIsNewest = !handyFreiRunning
+            || (phoneNewest ?? .distantPast) > (handyFreiGlucoseDate ?? .distantPast)
 
-        if let trend = message[WatchMessageKeys.trend] as? String {
-            self.trend = trend
-        }
+        if phoneBubbleIsNewest {
+            if let currentGlucose = message[WatchMessageKeys.currentGlucose] as? String {
+                self.currentGlucose = currentGlucose
+            }
 
-        if let delta = message[WatchMessageKeys.delta] as? String {
-            self.delta = delta
+            if let currentGlucoseColorString = message[WatchMessageKeys.currentGlucoseColorString] as? String {
+                self.currentGlucoseColorString = currentGlucoseColorString
+            }
+
+            if let trend = message[WatchMessageKeys.trend] as? String {
+                self.trend = trend
+            }
+
+            if let delta = message[WatchMessageKeys.delta] as? String {
+                self.delta = delta
+            }
         }
 
         if let iob = message[WatchMessageKeys.iob] as? String {
@@ -738,7 +758,7 @@ struct WatchHistoryLine: Identifiable, Equatable {
         }
 
         if let glucoseData = message[WatchMessageKeys.glucoseValues] as? [[String: Any]] {
-            glucoseValues = glucoseData.compactMap { data in
+            let phonePoints: [(date: Date, glucose: Double, color: Color)] = glucoseData.compactMap { data in
                 guard let glucose = data["glucose"] as? Double,
                       let timestamp = data["date"] as? TimeInterval,
                       let colorString = data["color"] as? String
@@ -750,7 +770,9 @@ struct WatchHistoryLine: Identifiable, Equatable {
                     colorString.toColor() // Convert colorString to Color
                 )
             }
-            .sorted { $0.date < $1.date }
+            // Handy-frei keeps the watch's own readings and adds the phone's; otherwise the phone's
+            // series is the chart.
+            glucoseValues = Self.chartSeries(handyFreiRunning ? glucoseValues + phonePoints : phonePoints)
         }
 
         if let minYAxisValue = message[WatchMessageKeys.minYAxisValue] {
@@ -916,29 +938,87 @@ struct WatchHistoryLine: Identifiable, Equatable {
     }
 
     /// The main bubble reads these fields. During Handy-frei they come from the watch, not the phone.
-    func applyHandyFreiDisplay(mgdl: Int, iob: Double, cob: Double, loopLine: String, loopAgeMinutes: Int) {
+    /// `history` is the loop's own glucose list (mg/dL, reading time, kept for a day). The chart is
+    /// rebuilt from it each time, so a relaunch or a phone push cannot leave only a few minutes on it.
+    func applyHandyFreiDisplay(
+        mgdl: Int,
+        iob: Double,
+        cob: Double,
+        loopLine: String,
+        loopAgeMinutes: Int,
+        history: [(date: Date, mgdl: Int)] = []
+    ) {
         let now = Date()
         handyFreiGlucose = mgdl
         handyFreiGlucoseDate = now
         handyFreiLoopLine = loopLine
-        currentGlucose = "\(mgdl)"
-        let previous = glucoseValues.last
-        if let previous {
+        currentGlucose = displayText(mgdl)
+        let value = displayValue(mgdl)
+        // The newest point from before this reading, not a copy of this reading from `history`.
+        if let previous = glucoseValues.last(where: { $0.date < now.addingTimeInterval(-30) }) {
             let minutes = max(now.timeIntervalSince(previous.date) / 60, 0.1)
-            let deltaValue = Double(mgdl) - previous.glucose
-            let perFive = deltaValue / minutes * 5
-            delta = String(format: "%+.0f", deltaValue)
-            trend = Self.handyFreiTrend(perFive)
+            let deltaValue = value - previous.glucose
+            let perFiveMgdl = (displayMmol ? deltaValue / Self.mmolPerMgdl : deltaValue) / minutes * 5
+            delta = String(format: displayMmol ? "%+.1f" : "%+.0f", deltaValue)
+            trend = Self.handyFreiTrend(perFiveMgdl)
         }
-        glucoseValues.append((date: now, glucose: Double(mgdl), color: currentGlucoseColorString.toColor()))
-        if glucoseValues.count > 36 {
-            glucoseValues.removeFirst(glucoseValues.count - 36)
-        }
+        let color = currentGlucoseColorString.toColor()
+        var points = glucoseValues
+        points.append(contentsOf: history.map { (date: $0.date, glucose: displayValue($0.mgdl), color: color) })
+        points.append((date: now, glucose: value, color: color))
+        glucoseValues = Self.chartSeries(points, now: now)
         self.iob = String(format: "%.1f", iob)
         self.cob = String(format: "%.0f", cob)
         lastLoopTime = "\(max(0, loopAgeMinutes)) min"
         lastWatchStateUpdate = now.timeIntervalSince1970
         publishWatchFace()
+    }
+
+    /// Same factor the phone uses (`GlucoseUnits.exchangeRate`).
+    private static let mmolPerMgdl = 0.0555
+
+    private static let mmolFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale.current
+        formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = 1
+        formatter.maximumFractionDigits = 1
+        return formatter
+    }()
+
+    /// A watch reading in the phone's display unit, rounded like the phone rounds it.
+    private func displayValue(_ mgdl: Int) -> Double {
+        guard displayMmol else { return Double(mgdl) }
+        return (Double(mgdl) * Self.mmolPerMgdl * 10).rounded() / 10
+    }
+
+    private func displayText(_ mgdl: Int) -> String {
+        guard displayMmol else { return "\(mgdl)" }
+        let value = displayValue(mgdl)
+        return Self.mmolFormatter.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
+    }
+
+    /// One chart series: real values only, sorted by reading time, one point per 30 s (a later copy
+    /// of the same reading replaces the earlier one), and only the last 24 hours, the longest window.
+    static func chartSeries(
+        _ points: [(date: Date, glucose: Double, color: Color)],
+        now: Date = Date()
+    ) -> [(date: Date, glucose: Double, color: Color)] {
+        let oldest = now.addingTimeInterval(-24 * 3600)
+        let newest = now.addingTimeInterval(5 * 60)
+        let sorted = points
+            .filter { $0.glucose.isFinite && $0.glucose > 0 && $0.date >= oldest && $0.date <= newest }
+            .sorted { $0.date < $1.date }
+        var series: [(date: Date, glucose: Double, color: Color)] = []
+        series.reserveCapacity(sorted.count)
+        for point in sorted {
+            if let last = series.last, point.date.timeIntervalSince(last.date) < 30 {
+                series[series.count - 1] = point
+            } else {
+                series.append(point)
+            }
+        }
+        return series
     }
 
     private static func handyFreiTrend(_ perFive: Double) -> String {

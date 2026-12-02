@@ -24,15 +24,25 @@ struct GlucoseChartView: View {
         }
     }
 
+    /// The phone sends a forecast with every loop. In Handy-frei, or with the phone away, the last one
+    /// stays behind; an old forecast must not stretch the time axis back to when it was made.
+    private var showsForecast: Bool {
+        guard state.showForecast, let start = state.forecastStartDate else { return false }
+        return Date().timeIntervalSince(start) < 15 * 60
+    }
+
     private var futureOffset: TimeInterval {
-        guard state.showForecast else { return 0 }
+        guard showsForecast else { return 0 }
         let now = Date()
+        let offset: TimeInterval
         if state.isForecastCone {
-            return forecastConePoints.last?.date.timeIntervalSince(now) ?? (2 * 3600)
+            offset = forecastConePoints.last?.date.timeIntervalSince(now) ?? (2 * 3600)
         } else {
             let maxLineDate = forecastLinePoints.map(\.date).max()
-            return maxLineDate?.timeIntervalSince(now) ?? (2 * 3600)
+            offset = maxLineDate?.timeIntervalSince(now) ?? (2 * 3600)
         }
+        // Always keep at least one hour of the past visible.
+        return min(max(offset, 0), Double(timeWindow.rawValue - 1) * 3600)
     }
 
     private var pastOffset: TimeInterval {
@@ -40,6 +50,7 @@ struct GlucoseChartView: View {
         return -(totalWindowDuration - futureOffset)
     }
 
+    /// Rolls with the clock: always now minus the window up to now (plus a fresh forecast).
     private var xAxisDomain: ClosedRange<Date> {
         let now = Date()
         let startDate = now.addingTimeInterval(pastOffset)
@@ -48,8 +59,37 @@ struct GlucoseChartView: View {
     }
 
     private var filteredValues: [(date: Date, glucose: Double, color: Color)] {
-        let cutoffDate = Date().addingTimeInterval(pastOffset)
-        return glucoseValues.filter { $0.date >= cutoffDate }
+        let now = Date()
+        let cutoffDate = now.addingTimeInterval(pastOffset)
+        let latest = now.addingTimeInterval(5 * 60)
+        return glucoseValues.filter { $0.date >= cutoffDate && $0.date <= latest && $0.glucose.isFinite && $0.glucose > 0 }
+    }
+
+    /// Changes once per new reading or window switch, so the log below is one line per chart update.
+    private var chartLogKey: String {
+        let values = filteredValues
+        return "\(values.count)-\(values.last?.date.timeIntervalSince1970 ?? 0)-\(timeWindow.rawValue)"
+    }
+
+    private static let logClock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private func logChartWindow() async {
+        let values = filteredValues
+        let domain = xAxisDomain
+        let clock = Self.logClock
+        let first = values.first.map { clock.string(from: $0.date) } ?? "-"
+        let last = values.last.map { clock.string(from: $0.date) } ?? "-"
+        let low = values.map(\.glucose).min() ?? 0
+        let high = values.map(\.glucose).max() ?? 0
+        await WatchLogger.shared.log(
+            "Chart \(timeWindow.rawValue)h: \(values.count) of \(glucoseValues.count) points, first \(first), last \(last), " +
+                "x \(clock.string(from: domain.lowerBound))-\(clock.string(from: domain.upperBound)), " +
+                "y \(low)-\(high), handyFrei \(state.handyFreiRunning), mmol \(state.displayMmol)"
+        )
     }
 
     struct ForecastConePoint: Identifiable {
@@ -67,7 +107,7 @@ struct GlucoseChartView: View {
     }
 
     private var forecastConePoints: [ForecastConePoint] {
-        guard state.showForecast, state.isForecastCone, let anchorDate = state.forecastStartDate else { return [] }
+        guard showsForecast, state.isForecastCone, let anchorDate = state.forecastStartDate else { return [] }
 
         let minForecast = state.forecastConeMin
         let maxForecast = state.forecastConeMax
@@ -89,7 +129,7 @@ struct GlucoseChartView: View {
     }
 
     private var forecastLinePoints: [ForecastLinePoint] {
-        guard state.showForecast, !state.isForecastCone, let anchorDate = state.forecastStartDate else { return [] }
+        guard showsForecast, !state.isForecastCone, let anchorDate = state.forecastStartDate else { return [] }
 
         var pts: [ForecastLinePoint] = []
         for (type, values) in state.forecastLines {
@@ -165,7 +205,7 @@ struct GlucoseChartView: View {
                         .symbolSize(glucosePointSize)
                     }
 
-                    if state.showForecast {
+                    if showsForecast {
                         if state.isForecastCone {
                             ForEach(forecastConePoints) { pt in
                                 AreaMark(
@@ -225,6 +265,9 @@ struct GlucoseChartView: View {
             }
         }
         .padding(.horizontal, 6)
+        .task(id: chartLogKey) {
+            await logChartWindow()
+        }
         .onTapGesture {
             withAnimation {
                 timeWindow = timeWindow.next
