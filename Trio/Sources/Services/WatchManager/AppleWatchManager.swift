@@ -97,6 +97,25 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
             }
             .store(in: &subscriptions)
 
+        // Libre 3 reads every minute but only about one value in five is stored, so the store
+        // publisher above alone leaves the watch bubble up to 4.5 minutes behind the phone's.
+        // Push the live sample too. Only while the watch app is reachable, so no backlog of
+        // background transfers builds up. Display only; the loop cadence is unchanged.
+        fetchGlucoseManager.latestLiveGlucose
+            .compactMap { $0?.dateString }
+            .removeDuplicates()
+            .throttle(for: .seconds(50), scheduler: DispatchQueue.global(qos: .background), latest: true)
+            .sink { [weak self] _ in
+                guard let self = self,
+                      let session = self.session, session.isPaired, session.isReachable,
+                      session.isWatchAppInstalled else { return }
+                Task {
+                    let state = await self.setupWatchState()
+                    await self.sendDataToWatch(state)
+                }
+            }
+            .store(in: &subscriptions)
+
         registerHandlers()
     }
 
@@ -215,6 +234,9 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                 .getNSManagedObject(with: overridePresetIds, context: context)
             let tempTargetPresetObjects: [TempTargetStored] = try await CoreDataStack.shared
                 .getNSManagedObject(with: tempTargetPresetIds, context: context)
+            // Libre 3 reads every minute but Core Data keeps about one value in five. The phone's
+            // bubble already shows this live sample; the watch bubble gets the same one. Display only.
+            let liveGlucose = fetchGlucoseManager.latestLiveGlucose.value
 
             return await context.perform {
                 var watchState = WatchState(date: Date())
@@ -248,14 +270,25 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                     return watchState
                 }
 
+                // Newest reading by sensor time: the live sample when it is newer than the stored one.
+                let storedDate = latestGlucose.date ?? .distantPast
+                let live: (date: Date, mgdl: Int, direction: String?)? = {
+                    guard let reading = liveGlucose,
+                          let mgdl = reading.glucose ?? reading.sgv, mgdl > 0,
+                          reading.dateString > storedDate,
+                          reading.dateString <= Date().addingTimeInterval(60),
+                          Date().timeIntervalSince(reading.dateString) < 15 * 60
+                    else { return nil }
+                    return (date: reading.dateString, mgdl: mgdl, direction: reading.direction?.rawValue)
+                }()
+                let bubbleMgdl = live?.mgdl ?? Int(latestGlucose.glucose)
+
                 // Assign currentGlucose and its color
                 /// Set current glucose with proper formatting
                 if self.units == .mgdL {
-                    watchState.currentGlucose = "\(latestGlucose.glucose)"
+                    watchState.currentGlucose = "\(bubbleMgdl)"
                 } else {
-                    let mgdlValue = Decimal(latestGlucose.glucose)
-                    let latestGlucoseValue = mgdlValue.formattedAsMmolL
-                    watchState.currentGlucose = "\(latestGlucoseValue)"
+                    watchState.currentGlucose = "\(Decimal(bubbleMgdl).formattedAsMmolL)"
                 }
 
                 /// Calculate latest color
@@ -270,14 +303,14 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                 let targetGlucose = self.currentGlucoseTarget
 
                 let currentGlucoseColor = Trio.getDynamicGlucoseColor(
-                    glucoseValue: Decimal(latestGlucose.glucose),
+                    glucoseValue: Decimal(bubbleMgdl),
                     highGlucoseColorValue: highGlucoseColorValue,
                     lowGlucoseColorValue: lowGlucoseColorValue,
                     targetGlucose: targetGlucose,
                     glucoseColorScheme: self.glucoseColorScheme
                 )
 
-                if Decimal(latestGlucose.glucose) <= self.lowGlucose || Decimal(latestGlucose.glucose) >= self.highGlucose {
+                if Decimal(bubbleMgdl) <= self.lowGlucose || Decimal(bubbleMgdl) >= self.highGlucose {
                     watchState.currentGlucoseColorString = currentGlucoseColor.toHexString()
                 } else {
                     watchState.currentGlucoseColorString = "#ffffff" // white when in range; colored when out of range
@@ -304,6 +337,15 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                     )
                 }
                 .sorted { $0.date < $1.date }
+                if let live {
+                    watchState.glucoseValues.append(WatchGlucoseObject(
+                        date: live.date,
+                        glucose: self.units == .mgdL
+                            ? Double(live.mgdl)
+                            : Double(truncating: Decimal(live.mgdl).asMmolL as NSNumber),
+                        color: currentGlucoseColor.toHexString()
+                    ))
+                }
 
                 // Set axis domain: min and max Y-axis values
                 // Apply unit parsing conditionally, if user uses mmol/L
@@ -331,12 +373,13 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
                 }
 
                 // Convert direction to trend string
-                watchState.trend = latestGlucose.direction
+                watchState.trend = live?.direction ?? latestGlucose.direction
 
-                // Calculate delta if we have at least 2 readings
-                if glucoseObjects.count >= 2 {
-                    var glucoseLast = Decimal(glucoseObjects[0].glucose)
-                    var glucoseSecondLast = Decimal(glucoseObjects[1].glucose)
+                // Calculate delta if we have at least 2 readings. A newer live sample counts as the
+                // newest one, the same pair the phone's bubble uses.
+                if live != nil || glucoseObjects.count >= 2 {
+                    var glucoseLast = Decimal(bubbleMgdl)
+                    var glucoseSecondLast = Decimal(glucoseObjects[live != nil ? 0 : 1].glucose)
                     if self.units == .mmolL {
                         glucoseLast = glucoseLast.asMmolL
                         glucoseSecondLast = glucoseSecondLast.asMmolL
