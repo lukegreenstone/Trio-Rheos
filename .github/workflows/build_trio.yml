@@ -1,17 +1,21 @@
 name: 4. Build Trio
-run-name: Build Trio (${{ github.ref_name }})
+run-name: Build Trio (${{ github.event_name == 'schedule' && 'claude/diabetes-app-watch-standalone-pkowud' || github.ref_name }})
 on:
   workflow_dispatch:
   schedule:
-    # Check for updates every Sunday
-    #   Later logic builds if there are updates or if it is the 2nd Sunday of the month
-    - cron: "43 6 * * 0" # Sunday at UTC 06:43
+    # Runs every Sunday, but only builds on the 2nd Sunday of even months (Feb, Apr, Jun,
+    #   Aug, Oct, Dec); all other scheduled runs end as "cancelled". Scheduled runs build the
+    #   Rheos branch (see TARGET_BRANCH), never main, and do not sync with upstream.
+    #   10:17 UTC is a low-US-traffic time; runs may still start hours late.
+    - cron: "17 10 * * 0" # Sunday at UTC 10:17
 
 env:
   GH_PAT: ${{ secrets.GH_PAT }}
   UPSTREAM_REPO: nightscout/Trio
   UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
-  TARGET_BRANCH: ${{ github.ref_name }} # target branch on fork to be kept in sync
+  # Scheduled runs always use github.ref_name == main (the default branch), so they are pinned
+  # to the Rheos branch instead. Manual runs use the branch selected when starting the workflow.
+  TARGET_BRANCH: ${{ github.event_name == 'schedule' && 'claude/diabetes-app-watch-standalone-pkowud' || github.ref_name }} # target branch on fork to build (and, for manual runs, to keep in sync)
 
 jobs:
   # use a single runner for these sequential steps
@@ -22,7 +26,7 @@ jobs:
       contents: write
     outputs:
       NEW_COMMITS: ${{ steps.sync.outputs.has_new_commits }}
-      IS_SECOND_IN_MONTH: ${{ steps.date-check.outputs.is_second_instance }}
+      IS_BIMONTHLY_BUILD_DAY: ${{ steps.date-check.outputs.is_build_day }}
 
     # Check GH_PAT, sync repository, check day in month
     steps:
@@ -86,8 +90,11 @@ jobs:
             exit 2
           fi
 
+      # Checkout and upstream sync are skipped on scheduled runs, so a scheduled run can never
+      # write to the Rheos branch or overwrite this workflow on main. They only run manually.
       - name: Checkout target repo
         if: |
+          github.event_name != 'schedule' &&
           steps.workflow-permission.outputs.has_permission == 'true' &&
           (vars.SCHEDULED_BUILD != 'false' || vars.SCHEDULED_SYNC != 'false')
         uses: actions/checkout@v5
@@ -96,7 +103,8 @@ jobs:
 
       # This syncs any target branch to upstream branch of the same name
       - name: Sync upstream changes
-        if: | # do not run the upstream sync action on the upstream repository
+        if: | # do not run the upstream sync action on the upstream repository or on scheduled runs
+          github.event_name != 'schedule' &&
           steps.workflow-permission.outputs.has_permission == 'true' &&
           vars.SCHEDULED_SYNC != 'false' && github.repository_owner != 'nightscout'
         id: sync
@@ -136,21 +144,35 @@ jobs:
           echo "If you want to enable automatic builds and updates for your Trio, please follow the instructions \
               under the following path <code>Trio/fastlane/testflight.md</code>." >> $GITHUB_STEP_SUMMARY
 
-      # Set a logic flag if this is the second instance of this day-of-week in this month
-      - name: Check if this is the second time this day-of-week happens this month
+      # Set a logic flag if this is the 2nd Sunday of an even month (bimonthly build day).
+      # Evaluated in UTC; scheduled runs often start hours late, so a run starting on a
+      # Monday evaluates the previous day (the Sunday it was scheduled for).
+      - name: Check if this is the 2nd Sunday of an even month
         id: date-check
         run: |
-          DAY_OF_MONTH=$(date +%-d)
-          WEEK_OF_MONTH=$(( ($(date +%-d) - 1) / 7 + 1 ))
-          if [[ $WEEK_OF_MONTH -eq 2 ]]; then
-            echo "is_second_instance=true" >> "$GITHUB_OUTPUT"
+          TS=$(date -u +%s)
+          if [[ $(date -u -d "@$TS" +%u) -eq 1 ]]; then
+            TS=$(( TS - 86400 ))
+          fi
+          DAY_OF_WEEK=$(date -u -d "@$TS" +%u)   # 7 = Sunday
+          DAY_OF_MONTH=$(date -u -d "@$TS" +%-d)
+          MONTH=$(date -u -d "@$TS" +%-m)
+          echo "Evaluated date (UTC): $(date -u -d "@$TS" +%F) (weekday $DAY_OF_WEEK)"
+          if [[ $DAY_OF_WEEK -eq 7 && $DAY_OF_MONTH -ge 8 && $DAY_OF_MONTH -le 14 && $(( MONTH % 2 )) -eq 0 ]]; then
+            echo "is_build_day=true" >> "$GITHUB_OUTPUT"
           else
-            echo "is_second_instance=false" >> "$GITHUB_OUTPUT"
+            echo "is_build_day=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # When a scheduled run finds nothing new to build, cancel the run so it shows
+      - name: Show branch for scheduled build
+        if: github.event_name == 'schedule'
+        run: |
+          echo "Scheduled run: branch '$TARGET_BRANCH' will be built if this is a bimonthly build day (is_build_day=${{ steps.date-check.outputs.is_build_day }}). Upstream sync is skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # When a scheduled run has nothing to build, cancel the run so it shows
   # as "cancelled" instead of "success" — a green check should always mean a
-  # new build was made.
+  # new build was made. Scheduled runs build only on the bimonthly build day;
+  # new upstream commits do not trigger a scheduled build (sync is skipped on schedule).
   cancel_when_no_build:
     needs: check_status
     name: Cancel run when there is nothing to build
@@ -159,14 +181,13 @@ jobs:
       actions: write
     if: |
       github.event_name == 'schedule' &&
-        !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') &&
-        !(vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
+        !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_BIMONTHLY_BUILD_DAY == 'true')
     steps:
       - name: Cancel the run
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "Repository is up to date and no monthly build is due — cancelling this run so it is not reported as a successful build." >> "$GITHUB_STEP_SUMMARY"
+          echo "No bimonthly build is due — cancelling this run so it is not reported as a successful build." >> "$GITHUB_STEP_SUMMARY"
           gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
           # Keep the job alive until the cancellation lands, so the run ends as
           # "cancelled" rather than completing successfully first.
@@ -182,8 +203,7 @@ jobs:
       secrets: inherit
       if: |
         github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_BIMONTHLY_BUILD_DAY == 'true')
 
   # Builds Trio
   build:
@@ -193,10 +213,9 @@ jobs:
     permissions:
       contents: write
     if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
+      | # builds with manual start; if scheduled: only on the 2nd Sunday of even months (Rheos branch)
       github.event_name == 'workflow_dispatch' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_BIMONTHLY_BUILD_DAY == 'true')
     steps:
       - name: Select Xcode version
         run: "sudo xcode-select --switch /Applications/Xcode_26.5.app/Contents/Developer"
